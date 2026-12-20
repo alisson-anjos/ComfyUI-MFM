@@ -1,4 +1,4 @@
-# ComfyUI-MFM (Modular Face Motion)
+# ComfyUI-MFM (Mesh Face Motion)
 
 ComfyUI nodes that turn a video into a tracked **3D head mesh** with **Google GNM v4**, and use it in many ways:
 - render it on black or over the video;

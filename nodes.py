@@ -1,4 +1,4 @@
-"""ComfyUI-MFM (Modular Face Motion) nodes for Google GNM v4 + MiniMax-H3 FaceMotion LoRA."""
+"""ComfyUI-MFM (Mesh Face Motion) nodes for Google GNM v4 + MiniMax-H3 FaceMotion LoRA."""
 from __future__ import annotations
 
 import atexit
