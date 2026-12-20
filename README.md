@@ -38,6 +38,8 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
    The nodes find `~/.venvs/gnm_v4` on their own (`Scripts\python.exe` on Windows). To use another interpreter, set `MFM_GNM_PYTHON=/path/to/python`.
 3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache). Workflow 07 also needs ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
 
+4. **Disk use.** The video frames are handed to the GNM worker through RAM (`/dev/shm` on Linux/WSL), so a full disk does not stop the nodes. Fits (a few MB each, slow to redo) and posed vertices (float16, quick to redo) are cached in the system temp folder (`comfyui_mfm_cache`), trimmed to **2 GB**: posed vertices go first, then the oldest fits. Set `MFM_CACHE_MAX_GB` to change the limit (`0` keeps only the current job).
+
 Restart ComfyUI after installing or updating.
 
 ## Nodes

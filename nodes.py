@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,73 @@ log = logging.getLogger("ComfyUI-MFM")
 
 WORKER_SCRIPT = Path(__file__).resolve().parent / "gnm_worker.py"
 CACHE_DIR = Path(tempfile.gettempdir()) / "comfyui_mfm_cache"
+# The cache keeps fits (small, slow to redo) and posed vertices (big, quick to redo). It is trimmed to this size,
+# vertices first, oldest first. MFM_CACHE_MAX_GB=0 keeps nothing but the current job's files.
+CACHE_MAX_BYTES = int(float(os.environ.get("MFM_CACHE_MAX_GB", "2")) * 2**30)
+_QUICK_TO_REDO = ("verts_", "retarget_", "mitsuba_")
+
+
+def _is_quick(p: Path) -> bool:
+    return any(p.name.startswith(x) or f"_{x}" in p.name for x in _QUICK_TO_REDO)
+
+
+def _trim_cache(keep=()) -> None:
+    """Keep the cache under CACHE_MAX_BYTES: delete posed vertices first, then whole old fits."""
+    if not CACHE_DIR.exists():
+        return
+    keep = {Path(k).resolve() for k in keep}
+    kept = lambda p: any(k == p or k in p.parents for k in keep)  # a kept file, or anything inside a kept folder
+    files = [p for p in CACHE_DIR.rglob("*") if p.is_file()]
+    total = sum(p.stat().st_size for p in files)
+    if total <= CACHE_MAX_BYTES:
+        return
+    for p in sorted((p for p in files if _is_quick(p)), key=lambda p: p.stat().st_mtime):
+        if total <= CACHE_MAX_BYTES:
+            return
+        if kept(p.resolve()):
+            continue
+        total -= p.stat().st_size
+        p.unlink(missing_ok=True)
+    dirs = [d for d in CACHE_DIR.iterdir() if d.is_dir()]
+    for d in sorted(dirs, key=lambda d: d.stat().st_mtime):
+        if total <= CACHE_MAX_BYTES:
+            return
+        if kept(d.resolve()) or any(d.resolve() in k.parents for k in keep):
+            continue
+        size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+        shutil.rmtree(d, ignore_errors=True)
+        total -= size
+
+
+def _handoff_dir(nbytes: int) -> Path:
+    """Where frames are handed to the GNM worker: RAM (/dev/shm) when it has room, else the cache folder.
+
+    The hand-off files only live while the worker reads them; in RAM they never touch the disk.
+    """
+    shm = Path("/dev/shm")
+    if shm.is_dir():
+        try:
+            st = os.statvfs(shm)
+            if st.f_bavail * st.f_frsize > 2 * nbytes + (1 << 30):
+                d = shm / "comfyui_mfm"
+                d.mkdir(parents=True, exist_ok=True)
+                return d
+        except OSError:
+            pass
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return CACHE_DIR
+
+
+def _store_verts(tmp: Path, out: Path) -> None:
+    """Posed vertices on disk as float16: half the size, sub-millimetre precision."""
+    np.save(out, np.load(tmp).astype(np.float16))
+    Path(tmp).unlink(missing_ok=True)
+    _trim_cache(keep=(out,))
+
+
+def _load_verts(path: Path) -> np.ndarray:
+    os.utime(path)  # recently used: trimmed last
+    return np.load(path).astype(np.float32)
 EXIT_NO_GPU = 17
 GPU_START_RETRIES = 3
 # VRAM the JAX fitter may need; ComfyUI frees only this much (not every model).
@@ -354,8 +422,9 @@ def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: i
     work_dir.mkdir(parents=True, exist_ok=True)
     out_npz = work_dir / "gnm_params.npz"
     if out_npz.exists():
+        os.utime(work_dir)
         return out_npz
-    in_npy = work_dir / "frames.npy"
+    in_npy = _handoff_dir(frames_work.nbytes) / f"frames_{work_dir.name}.npy"
     np.save(in_npy, frames_work)
     try:
         _WORKER.run(
@@ -377,8 +446,14 @@ def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: i
             progress=progress,
         )
         os.replace(work_dir / "gnm_params.tmp.npz", out_npz)
+        first = work_dir / "verts_original_x1.000.npy"
+        if first.exists() and np.load(first, mmap_mode="r").dtype != np.float16:
+            tmp = first.with_name("verts_original_x1.000.f32.npy")
+            os.replace(first, tmp)
+            _store_verts(tmp, first)
     finally:
         in_npy.unlink(missing_ok=True)
+    _trim_cache(keep=(out_npz,))
     return out_npz
 
 
@@ -418,8 +493,8 @@ def _pose_vertices(npz: str, identity_mode: str, prior_std: float, prior_seed: i
             keep_models_loaded=keep_models_loaded,
             progress=progress,
         )
-        os.replace(tmp, out)
-    return np.load(out)
+        _store_verts(tmp, out)
+    return _load_verts(out)
 
 
 # --------------------------------------------------------------------------
@@ -535,8 +610,10 @@ class MFM_GNMExtractVideo:
 
     @staticmethod
     def _mitsuba(out_npz: Path, verts: np.ndarray, frames: np.ndarray, keep_models_loaded: bool):
-        d = out_npz.parent
-        vp, bg, mo, ov = d / "mitsuba_verts.npy", d / "mitsuba_bg.npy", d / "mitsuba_mo.npy", d / "mitsuba_ov.npy"
+        d = _handoff_dir(verts.nbytes + 3 * frames.nbytes)
+        tag = out_npz.parent.name
+        vp, bg, mo, ov = (d / f"mitsuba_verts_{tag}.npy", d / f"mitsuba_bg_{tag}.npy", d / f"mitsuba_mo_{tag}.npy",
+                          d / f"mitsuba_ov_{tag}.npy")
         np.save(vp, verts)
         np.save(bg, frames)
         try:
@@ -677,10 +754,10 @@ class MFM_GNMRetargetToImage:
                 keep_models_loaded=keep_models_loaded,
                 progress=progress.sub(0.7, 0.8),
             )
-            os.replace(tmp, out)
+            _store_verts(tmp, out)
         elif not keep_models_loaded:
             _WORKER.stop()
-        verts = np.load(out)
+        verts = _load_verts(out)
         bg = np.repeat(ref_u8, verts.shape[0], axis=0)
         mo, ov = _render(verts, str(ref_npz), _opts(render_options), bg, progress.sub(0.8, 1.0), size=(W0, H0),
                          texture=_texture(render_options))
@@ -717,9 +794,8 @@ class MFM_GNMLandmarks2D:
         }
 
     def render(self, mfm_params, style, circle_radius, line_thickness, images=None):
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
         params_path = mfm_params["npz_path"]
-        with tempfile.TemporaryDirectory(dir=CACHE_DIR) as td:
+        with tempfile.TemporaryDirectory(dir=_handoff_dir(images.numel() if images is not None else 0)) as td:
             bg_npy = ""
             if images is not None and style != "wireframe_black_bg":
                 bg_npy = str(Path(td) / "bg.npy")
@@ -1058,10 +1134,13 @@ def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps:
         h.update(hashlib.blake2b(np.ascontiguousarray(masks[:, :, ::4, ::4]).tobytes(), digest_size=16).digest())
     work_dir = CACHE_DIR / f"multi_{h.hexdigest()}"
     done = work_dir / "people.json"
-    if not done.exists():
+    if done.exists():
+        os.utime(work_dir)
+    else:
         work_dir.mkdir(parents=True, exist_ok=True)
-        in_npy = work_dir / "frames.npy"
-        mask_npy = work_dir / "masks.npy"
+        hand = _handoff_dir(frames_work.nbytes + (masks.nbytes if masks is not None else 0))
+        in_npy = hand / f"frames_{work_dir.name}.npy"
+        mask_npy = hand / f"masks_{work_dir.name}.npy"
         np.save(in_npy, frames_work)
         if masks is not None:
             np.save(mask_npy, masks)
@@ -1076,6 +1155,7 @@ def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps:
         finally:
             in_npy.unlink(missing_ok=True)
             mask_npy.unlink(missing_ok=True)
+        _trim_cache(keep=(work_dir,))
     return [work_dir / p["npz"] for p in json.loads(done.read_text())]
 
 
