@@ -42,6 +42,24 @@ SILKY_GROUP_COLORS: tuple[tuple[str, tuple[float, float, float]], ...] = (
     ("teeth", (0.88, 0.90, 0.94)),
 )
 
+# "gnm_studio": saturated cyan of Google's GNM demo renders (linear RGB), soft studio lighting.
+STUDIO_BASE = (0.06, 0.36, 0.53)
+STUDIO_GROUP_COLORS: tuple[tuple[str, tuple[float, float, float]], ...] = (
+    ("left_brow_region", (0.05, 0.25, 0.40)),
+    ("right_brow_region", (0.05, 0.25, 0.40)),
+    ("eyelid_thickness", (0.03, 0.15, 0.26)),
+    ("eyelid_shrinkwrap", (0.03, 0.15, 0.26)),
+    ("upper_lip", (0.08, 0.33, 0.50)),
+    ("lower_lip", (0.08, 0.33, 0.50)),
+    ("scleras", (0.80, 0.88, 0.92)),
+    ("irises", (0.03, 0.12, 0.22)),
+    ("pupils", (0.005, 0.005, 0.005)),
+    ("mouth_sock", (0.02, 0.06, 0.10)),
+    ("gums", (0.07, 0.22, 0.34)),
+    ("tongue", (0.10, 0.30, 0.45)),
+    ("teeth", (0.80, 0.86, 0.90)),
+)
+
 # Distinct colors for the "regions" color mode (linear RGB).
 REGION_COLORS: tuple[tuple[str, tuple[float, float, float]], ...] = (
     ("forehead_region", (0.55, 0.45, 0.80)),
@@ -81,7 +99,7 @@ MOUTH_INTERIOR_GROUPS = ("mouth_sock", "teeth", "gums", "tongue")
 EYE_GROUPS = ("eye_interiors", "scleras", "irises", "pupils", "eye_sockets")
 
 HEAD_CUTS = ("head", "head_and_neck", "face_only", "jaw")
-COLOR_MODES = ("silky_blue", "regions", "normals", "flat_gray")
+COLOR_MODES = ("silky_blue", "regions", "normals", "flat_gray", "gnm_studio")
 
 
 @dataclass(frozen=True)
@@ -172,6 +190,9 @@ class MeshTopology:
             table = REGION_COLORS
         elif opts.color_mode == "flat_gray":
             return np.tile(np.array([0.60, 0.60, 0.60], dtype=np.float32), (n, 1))
+        elif opts.color_mode == "gnm_studio":
+            col = np.tile(np.array(STUDIO_BASE, dtype=np.float32), (n, 1))
+            table = STUDIO_GROUP_COLORS
         else:
             col = np.tile(np.array(SILKY_BASE, dtype=np.float32), (n, 1))
             table = SILKY_GROUP_COLORS
@@ -405,6 +426,7 @@ class GNMRenderer:
         background: torch.Tensor | None = None,
         progress=None,
         chunk: int | None = None,
+        principal: tuple[float, float] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Renders (T, V, 3) camera-space vertices to uint8 (mesh_only, overlay).
 
@@ -428,7 +450,8 @@ class GNMRenderer:
             v = verts_cam[t0:t0 + chunk].to(self.device, torch.float32)
             B = v.shape[0]
             z = v[..., 2]
-            xy = torch.stack([fx * v[..., 0] / z + width / 2.0, fx * v[..., 1] / z + height / 2.0], -1) * s
+            pcx, pcy = principal if principal is not None else (width / 2.0, height / 2.0)
+            xy = torch.stack([fx * v[..., 0] / z + pcx, fx * v[..., 1] / z + pcy], -1) * s
             buf = _rasterize(xy, z, self.tris, Hs, Ws, self.budget)
             hit, gid = _decode(buf, nF)
             pix = torch.nonzero(hit).squeeze(1)
@@ -476,7 +499,20 @@ class GNMRenderer:
                     lit = cos_l * facing
                     if self.opts.shadows:
                         lit = lit * self._shadow_factor(v, P, N, frame)
-                    rgb = col * (light_scale * lit + self.ambient)[:, None]
+                    if self.opts.color_mode == "gnm_studio" and self.ambient == 0:
+                        # soft studio look: wrapped key, camera fill, sky ambient and a faint sheen
+                        nl = (N @ -self.light)
+                        wrap = ((nl + 0.35) / 1.35).clamp(min=0) * facing
+                        if self.opts.shadows:
+                            wrap = wrap * (0.35 + 0.65 * self._shadow_factor(v, P, N, frame))
+                        nv = (N * view).sum(-1).clamp(min=0)
+                        sky = 0.5 + 0.5 * (-N[:, 1])
+                        h = -self.light + view
+                        h = h / (h.norm(dim=-1, keepdim=True) + 1e-9)
+                        spec = ((N * h).sum(-1).clamp(min=0) ** 40) * 0.10 * facing
+                        rgb = col * (1.00 * wrap + 0.16 * nv + 0.06 * sky)[:, None] + spec[:, None]
+                    else:
+                        rgb = col * (light_scale * lit + self.ambient)[:, None]
                 img[pix, :3] = rgb
                 img[pix, 3] = 1.0
             img = img.view(B, Hs, Ws, 4).permute(0, 3, 1, 2)
@@ -490,7 +526,7 @@ class GNMRenderer:
                 img = img[:, :, cx_off::s, cx_off::s][:, :, :height, :width]
             img = img.permute(0, 2, 3, 1)
             alpha = img[..., 3:4].clamp(0, 1)
-            tint_k = 0.0 if (self.opts.color_mode == "normals" or self.tex is not None or self.ambient > 0) else 0.09
+            tint_k = 0.0 if (self.opts.color_mode in ("normals", "gnm_studio") or self.tex is not None or self.ambient > 0) else 0.09
             lin = (img[..., :3] + tint_k * alpha * tint).clamp(0, 1)
             rgb8 = (lin.pow(1.0 / 2.2) * 255.0).clamp(0, 255).to(torch.uint8).float()
             mesh_out[t0:t0 + B] = (rgb8 * alpha).clamp(0, 255).to(torch.uint8).cpu()

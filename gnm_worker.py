@@ -642,8 +642,96 @@ def _discover_people(frame: np.ndarray, landmark_model, max_people: int, min_con
     return found
 
 
-def _track_people(frames: np.ndarray, seeds: list, landmark_model, num_real: int, on_progress=None) -> list:
-    """Joint frame-by-frame tracking; each person's ROI masks the others' current faces (no ID swaps)."""
+def _shot_starts(frames: np.ndarray, num_real: int, threshold: float = 0.5) -> list[int]:
+    """Frames that start a new camera shot (hard cuts and flashes), from small color histograms."""
+    step = max(1, min(frames.shape[1], frames.shape[2]) // 48)
+    hists = []
+    for f in frames[:num_real]:
+        q = (f[::step, ::step] // 64).reshape(-1, 3).astype(np.int32)
+        h = np.bincount(q[:, 0] * 16 + q[:, 1] * 4 + q[:, 2], minlength=64).astype(np.float32)
+        hists.append(h / max(h.sum(), 1.0))
+    dist = lambda a, b: 0.5 * float(np.abs(hists[a] - hists[b]).sum())
+    starts, i = [], 1
+    while i < len(hists):
+        if dist(i, i - 1) > threshold:
+            # a flash (or a few blown frames): the picture comes back to what it was within a few frames
+            back = next((j for j in range(i + 1, min(len(hists), i + 9)) if dist(j, i - 1) < 0.6 * threshold), None)
+            if back is not None:
+                i = back + 1
+                continue
+            if not starts or i - starts[-1] >= 8:  # a fade or a flicker gives several cuts in a row: keep the first
+                starts.append(i)
+        i += 1
+    return starts
+
+
+def _appearance(frame: np.ndarray, box) -> np.ndarray:
+    """A coarse color signature of a face (the middle of its box): tells two people apart after a loss."""
+    H, W = frame.shape[:2]
+    cx, cy = 0.5 * (box.left + box.right), 0.5 * (box.top + box.bottom)
+    hw, hh = 0.3 * box.width, 0.3 * box.height
+    crop = frame[max(0, int(cy - hh)):min(H, int(cy + hh)), max(0, int(cx - hw)):min(W, int(cx + hw))]
+    if crop.size == 0:
+        return np.full(64, 1 / 64, np.float32)
+    q = (crop // 64).reshape(-1, 3).astype(np.int32)
+    h = np.bincount(q[:, 0] * 16 + q[:, 1] * 4 + q[:, 2], minlength=64).astype(np.float32)
+    return h / max(h.sum(), 1.0)
+
+
+def _mask_cover(mask: np.ndarray | None, box) -> float:
+    """How much of a face box lies inside a person mask (1.0 without a mask)."""
+    if mask is None:
+        return 1.0
+    H, W = mask.shape
+    x0, x1 = max(0, int(box.left)), min(W, int(box.right) + 1)
+    y0, y1 = max(0, int(box.top)), min(H, int(box.bottom) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return float(mask[y0:y1, x0:x1].mean())
+
+
+def _centre(b):
+    return 0.5 * (b.left + b.right), 0.5 * (b.top + b.bottom)
+
+
+def _find_seeds(frames: np.ndarray, landmark_model, max_people: int, num_real: int, masks: np.ndarray | None):
+    """Where each person is first seen: [(frame, box)].
+
+    Without masks: the faces of the first frame with any face, left to right (up to max_people).
+    With masks (one per person): for each mask, the first frame where a face lies inside it.
+    """
+    if masks is None:
+        for fi in range(0, num_real, 2):
+            found = _discover_people(frames[fi], landmark_model, max_people)
+            if found:
+                return [(fi, b) for b in found]
+        return []
+    seeds = []
+    for p in range(masks.shape[0]):
+        seed = None
+        for fi in range(0, num_real, 2):
+            if masks[p, fi].mean() < 0.0005:
+                continue
+            cands = [b for b in _discover_people(frames[fi], landmark_model, 4, min_conf=0.80) if _mask_cover(masks[p, fi], b) >= 0.25]
+            if cands:
+                seed = (fi, max(cands, key=lambda b: _mask_cover(masks[p, fi], b)))
+                break
+        if seed is None:
+            raise ValueError(f"MFM: no face found inside person_{p + 1}_mask.")
+        seeds.append(seed)
+    return seeds
+
+
+def _track_people(frames: np.ndarray, seeds: list, landmark_model, num_real: int, on_progress=None,
+                  masks: np.ndarray | None = None, shot_starts=()) -> tuple[list, np.ndarray]:
+    """Joint frame-by-frame tracking with presence.
+
+    Each person's ROI masks the others' current faces (no ID swaps). A person is ABSENT on a frame when the
+    tracker loses the face (turned away, out of frame, another shot); every new camera shot starts lost.
+    A lost person is searched for in the whole frame and taken back: inside its mask when masks are given,
+    else the biggest face for one person, else the face that looks most like it (coarse color signature).
+    Returns the per-person boxes and a presence array [P, T].
+    """
     import jax.numpy as jnp
     from gnm.prediction.fitter import bounding_box as fitter_bbox
     from gnm.prediction.predictors.core import rectangle as pred_rect
@@ -655,49 +743,142 @@ def _track_people(frames: np.ndarray, seeds: list, landmark_model, num_real: int
     fill = np.array(frames[0].mean(axis=(0, 1)), dtype=np.uint8)
     xyxy = [np.full((1, T, 1, 4), np.nan, np.float32) for _ in range(P)]
     conf = [np.zeros((1, T, 1), np.float32) for _ in range(P)]
-    cur = list(seeds)
-    centre = lambda b: (0.5 * (b.left + b.right), 0.5 * (b.top + b.bottom))
+    present = np.zeros((P, T), bool)
+    cur = [None] * P  # the tracked box, None while lost
+    last = [b for _, b in seeds]  # the last box seen (keeps the arrays finite while absent)
+    sig = [_appearance(frames[f], b) for f, b in seeds]
+    starts = set(shot_starts)
     for fi in range(T):
-        if fi >= num_real:  # padded tail: hold the last boxes
+        if fi >= num_real:  # padded tail: hold the last state
             for p in range(P):
-                xyxy[p][0, fi, 0] = cur[p].xyxy
-                conf[p][0, fi, 0] = 0.5
+                xyxy[p][0, fi, 0] = last[p].xyxy
+                conf[p][0, fi, 0] = conf[p][0, num_real - 1, 0]
+                present[p, fi] = present[p, num_real - 1]
             continue
         frame = frames[fi]
-        nxt = list(cur)
+        if fi in starts:
+            cur = [None] * P
         for p in range(P):
+            if seeds[p][0] == fi:
+                cur[p] = seeds[p][1]
+        nxt = [None] * P
+        for p in range(P):
+            if cur[p] is None:
+                continue
+            mk = None if masks is None else masks[p, fi]
+            if mk is not None and mk.mean() < 0.0005:
+                continue  # the mask says this person is not in the frame
             work = frame
-            if P > 1:
+            others = [q for q in range(P) if q != p and cur[q] is not None]
+            if others:
                 work = frame.copy()
-                for q in range(P):
-                    if q != p:
-                        qx, qy = centre(cur[q])
-                        hw, hh = 0.42 * cur[q].width, 0.46 * cur[q].height
-                        work[max(0, int(qy - hh)):min(H, int(qy + hh)), max(0, int(qx - hw)):min(W, int(qx + hw))] = fill
+                for q in others:
+                    qx, qy = _centre(cur[q])
+                    hw, hh = 0.42 * cur[q].width, 0.46 * cur[q].height
+                    work[max(0, int(qy - hh)):min(H, int(qy + hh)), max(0, int(qx - hw)):min(W, int(qx + hw))] = fill
             pred = landmark_model.predict_from_rois([work], [landmark_model.roi_from_box(cur[p])], refinement_steps=1)
             nb = iterative_detector._extract_tight_box(
                 image_coordinates=pred.image_coordinates[0], normalized_sigmas=pred.normalized_sigmas[0],
                 image_rectangle=img_rect, crop_to_image=landmark_model.crop_to_image)
-            ok = False
-            if nb is not None and nb.confidence >= 0.40:
-                (x0, y0), (x1, y1) = centre(cur[p]), centre(nb)
-                jump = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
-                collides = any(
-                    ((x1 - centre(cur[q])[0]) ** 2 + (y1 - centre(cur[q])[1]) ** 2) ** 0.5
-                    < 0.55 * max(cur[p].width, cur[q].width) for q in range(P) if q != p)
-                if not collides and jump < 0.50 * max(cur[p].width, cur[p].height, 40.0):
-                    nxt[p] = nb
-                    xyxy[p][0, fi, 0] = nb.xyxy
-                    conf[p][0, fi, 0] = float(nb.confidence)
-                    ok = True
-            if not ok:
-                xyxy[p][0, fi, 0] = cur[p].xyxy
-                conf[p][0, fi, 0] = 0.5
+            if nb is None or nb.confidence < 0.40 or _mask_cover(mk, nb) < 0.25:
+                continue
+            (x0, y0), (x1, y1) = _centre(cur[p]), _centre(nb)
+            jump = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+            collides = any(
+                ((x1 - _centre(cur[q])[0]) ** 2 + (y1 - _centre(cur[q])[1]) ** 2) ** 0.5
+                < 0.55 * max(cur[p].width, cur[q].width) for q in others)
+            if not collides and jump < 0.50 * max(cur[p].width, cur[p].height, 40.0):
+                nxt[p] = nb
+        lost = [p for p in range(P) if nxt[p] is None and seeds[p][0] <= fi]
+        if lost:
+            taken = [nxt[q] for q in range(P) if nxt[q] is not None]
+            cands = [b for b in _discover_people(frame, landmark_model, P + 2, min_conf=0.90)
+                     if all(((_centre(b)[0] - _centre(t)[0]) ** 2 + (_centre(b)[1] - _centre(t)[1]) ** 2) ** 0.5
+                            > 0.55 * max(b.width, t.width) for t in taken)]
+            pairs = []
+            for p in lost:
+                mk = None if masks is None else masks[p, fi]
+                for ci, b in enumerate(cands):
+                    if mk is not None:
+                        score = _mask_cover(mk, b)
+                        if score < 0.25:
+                            continue
+                    elif P == 1:
+                        score = b.width * b.height
+                    else:
+                        score = float(np.sqrt(sig[p] * _appearance(frame, b)).sum())  # Bhattacharyya coefficient
+                        if score < 0.5:
+                            continue
+                    pairs.append((score, p, ci))
+            used_p, used_c = set(), set()
+            for score, p, ci in sorted(pairs, reverse=True):
+                if p in used_p or ci in used_c:
+                    continue
+                nxt[p] = cands[ci]
+                used_p.add(p)
+                used_c.add(ci)
+        for p in range(P):
+            if nxt[p] is not None:
+                last[p] = nxt[p]
+                present[p, fi] = True
+                xyxy[p][0, fi, 0] = nxt[p].xyxy
+                conf[p][0, fi, 0] = float(nxt[p].confidence)
+                if masks is not None or P == 1:
+                    continue
+                sig[p] = 0.95 * sig[p] + 0.05 * _appearance(frame, nxt[p])
+            else:
+                xyxy[p][0, fi, 0] = last[p].xyxy
+                conf[p][0, fi, 0] = 0.0
         cur = nxt
         if on_progress and fi % 8 == 0:
             on_progress(fi / max(1, num_real))
-    return [fitter_bbox.BoundingBox.create(xyxy=jnp.asarray(xyxy[p]), confidence=jnp.asarray(conf[p]),
-                                           mask=jnp.asarray(np.ones((1, T, 1), bool))) for p in range(P)]
+    boxes = [fitter_bbox.BoundingBox.create(xyxy=jnp.asarray(xyxy[p]), confidence=jnp.asarray(conf[p]),
+                                            mask=jnp.asarray(present[p].reshape(1, T, 1)))
+             for p in range(P)]
+    return boxes, present
+
+
+def _runs(flags: np.ndarray, value: bool, lo: int, hi: int):
+    """(start, end) of the runs of `value` in flags[lo:hi], end exclusive."""
+    out, i = [], lo
+    while i < hi:
+        if flags[i] == value:
+            j = i
+            while j < hi and flags[j] == value:
+                j += 1
+            out.append((i, j))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _clean_presence(seen: np.ndarray, shot_starts, num_real: int, min_run: int = 6, max_gap: int = 4,
+                    conf: np.ndarray | None = None, min_median_conf: float = 0.85):
+    """Steady presence from the raw per-frame tracking result, shot by shot.
+
+    Returns (evidence, drawn): evidence drops visible runs shorter than min_run or whose median detection
+    confidence is below min_median_conf (a stray detection on a light, a crowd, a tiny face); drawn also fills gaps of up to max_gap frames between visible runs of the same
+    shot (a blink of the tracker), so the mesh does not flicker. Fitting uses evidence, drawing uses drawn.
+    """
+    evidence = seen.copy()
+    drawn = seen.copy()
+    bounds = [0, *sorted(s for s in shot_starts if 0 < s < num_real), num_real]
+    for p in range(seen.shape[0]):
+        for lo, hi in zip(bounds[:-1], bounds[1:]):
+            for a, b in _runs(evidence[p], True, lo, hi):
+                weak = conf is not None and float(np.median(conf[p, a:b])) < min_median_conf
+                if b - a < min_run or weak:  # a stray or doubtful detection (real faces score about 0.95)
+                    evidence[p, a:b] = False
+            drawn[p, lo:hi] = evidence[p, lo:hi]
+            for a, b in _runs(drawn[p], False, lo, hi):
+                if a > lo and b < hi and b - a <= max_gap:
+                    drawn[p, a:b] = True
+    T = seen.shape[1]
+    if T > num_real:  # padded tail follows the last real frame
+        evidence[:, num_real:] = evidence[:, num_real - 1:num_real]
+        drawn[:, num_real:] = drawn[:, num_real - 1:num_real]
+    return evidence, drawn
 
 
 def cmd_extract_multi(args):
@@ -732,12 +913,23 @@ def cmd_extract_multi(args):
     lm0 = lm_models[0]
 
     t = time.time()
-    seeds = _discover_people(frames_work[0], lm0, args.max_people)
+    masks = None
+    if args.masks_npy:
+        masks = np.load(args.masks_npy) > 127  # [P, T, H_s, W_s]
+        masks = np.concatenate([masks, np.repeat(masks[:, -1:], pad_T - T_orig, axis=1)], axis=1)
+    seeds = _find_seeds(frames_work, lm0, args.max_people, T_orig, masks)
     if not seeds:
-        raise ValueError("MFM multi-person extract: no face found in the first frame.")
+        raise ValueError("MFM multi-person extract: no face found in the video.")
+    shot_starts = _shot_starts(frames_work, T_orig) if args.shot_cuts else []
     _progress(0.04, f"tracking {len(seeds)} people")
-    boxes = _track_people(frames_pad, seeds, lm0, T_orig, on_progress=lambda f: _progress(0.04 + 0.2 * f, "tracking"))
+    boxes, present = _track_people(frames_pad, seeds, lm0, T_orig, masks=masks, shot_starts=shot_starts,
+                                   on_progress=lambda f: _progress(0.04 + 0.2 * f, "tracking"))
     times["track"] = time.time() - t
+    conf = np.stack([np.asarray(b.confidence, np.float32).reshape(-1) for b in boxes])
+    present, drawn = _clean_presence(present, shot_starts, T_orig, conf=conf)
+    for k in range(len(seeds)):
+        if present[k, :T_orig].sum() < 2:
+            raise ValueError(f"MFM multi-person extract: person {k + 1} is visible on fewer than 2 frames.")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -763,11 +955,17 @@ def cmd_extract_multi(args):
                 intrinsics.IntrinsicsFromImageSizeProcessor(),
             ))
             obs, fit = pre.process(obs, fit)
+            # absent frames carry no landmark evidence: the fit bridges them with its temporal terms
+            w = np.asarray(obs.landmarks.weights, dtype=np.float32)
+            keep = present[k].reshape((1, pad_T) + (1,) * (w.ndim - 2)).astype(np.float32)
+            obs = dataclasses.replace(obs, landmarks=dataclasses.replace(obs.landmarks, weights=jnp.asarray(w * keep)))
             times["landmarks"] = times.get("landmarks", 0.0) + time.time() - t
             color = PERSON_COLORS[k % len(PERSON_COLORS)]
             _fit_and_save(m, obs, fit, args, chunk, pad_T, T_orig, W_s, H_s, float(args.fps),
                           out_dir / f"person_{k}.npz", times, progress_span=(a + 0.1 * (b - a), b),
-                          extra={"color_name": np.array([color])})
+                          extra={"color_name": np.array([color]), "present": drawn[k, :T_orig].astype(np.uint8),
+                                 "seen": present[k, :T_orig].astype(np.uint8),
+                                 "shot_starts": np.asarray(shot_starts, np.int32)})
             people.append({"index": k, "color": color, "npz": f"person_{k}.npz"})
     finally:
         pool.shutdown(wait=False)
@@ -1134,6 +1332,8 @@ def build_parser() -> argparse.ArgumentParser:
     px.add_argument("--expr_freedom", type=float, default=1.0)
     px.add_argument("--smoothing", type=float, default=1.0)
     px.add_argument("--identity_rigidity", type=float, default=1.0)
+    px.add_argument("--masks_npy", default="", help="uint8 [P, T, H, W]: one mask per person (person k = mask k)")
+    px.add_argument("--shot_cuts", action="store_true", help="re-find every person after each camera cut")
 
     pr = sub.add_parser("rerender")
     pr.add_argument("--in_npz", required=True)

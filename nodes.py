@@ -444,7 +444,7 @@ class MFM_GNMMeshOptions:
                 "show_eye_shells": ("BOOLEAN", {"default": d.show_eye_shells, "tooltip": "Transparent cornea/eye exterior shells (hidden in the training look; they cover the pupils)."}),
                 "show_mouth_interior": ("BOOLEAN", {"default": d.show_mouth_interior, "tooltip": "Teeth, gums, tongue and the inner mouth."}),
                 "show_ears": ("BOOLEAN", {"default": d.show_ears, "tooltip": "Ears."}),
-                "color_mode": (list(mfm_render.COLOR_MODES), {"default": d.color_mode, "tooltip": "silky_blue: the FaceMotion LoRA training look. regions: a distinct color per face region. normals: camera-space normal map (no lighting). flat_gray: neutral gray clay."}),
+                "color_mode": (list(mfm_render.COLOR_MODES), {"default": d.color_mode, "tooltip": "silky_blue: the FaceMotion LoRA training look. regions: a distinct color per face region. normals: camera-space normal map (no lighting). flat_gray: neutral gray clay. gnm_studio: the saturated cyan of the Google GNM demo with soft studio light (the Face Motion v2 LoRA look)."}),
                 "shadows": ("BOOLEAN", {"default": d.shadows, "tooltip": "Cast shadows from the key light (on in the training look)."}),
                 "supersample": ("INT", {"default": d.supersample, "min": 1, "max": 4, "tooltip": "Anti-aliasing samples per pixel side (3 = 9 samples). Higher is smoother and slower."}),
                 "renderer": (["gpu", "mitsuba_cpu"], {"default": "gpu", "tooltip": "gpu: PyTorch rasterizer on ComfyUI's GPU (fast, matches the original look). mitsuba_cpu: the original Mitsuba CPU renderer (slow; ignores every option above)."}),
@@ -1044,27 +1044,73 @@ class MFM_BodyHeadMerge:
 
 def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps: int, temp_steps: int,
                 fast_landmarks: bool, expression_freedom: float, temporal_smoothing: float,
-                keep_models_loaded: bool, progress: _Progress | None) -> list[Path]:
-    """Multi-person track + fit, cached by content and settings. Returns person npz paths, left to right."""
+                keep_models_loaded: bool, progress: _Progress | None, masks: np.ndarray | None = None,
+                shot_cuts: bool = True) -> list[Path]:
+    """Multi-person track + fit, cached by content and settings. Returns person npz paths (person 1 first).
+
+    masks: optional uint8 [P, T, H, W] at the work size, one per person (person k = mask k).
+    """
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     h = _hash_frames(frames_work)
-    h.update(f"multi_v1_{fps:.3f}_{max_people}_{cal_steps}_{temp_steps}_{fast_landmarks}_"
-             f"{expression_freedom:.3f}_{temporal_smoothing:.3f}".encode())
+    h.update(f"multi_v2_{fps:.3f}_{max_people}_{cal_steps}_{temp_steps}_{fast_landmarks}_"
+             f"{expression_freedom:.3f}_{temporal_smoothing:.3f}_{shot_cuts}".encode())
+    if masks is not None:
+        h.update(hashlib.blake2b(np.ascontiguousarray(masks[:, :, ::4, ::4]).tobytes(), digest_size=16).digest())
     work_dir = CACHE_DIR / f"multi_{h.hexdigest()}"
     done = work_dir / "people.json"
     if not done.exists():
         work_dir.mkdir(parents=True, exist_ok=True)
         in_npy = work_dir / "frames.npy"
+        mask_npy = work_dir / "masks.npy"
         np.save(in_npy, frames_work)
+        if masks is not None:
+            np.save(mask_npy, masks)
         try:
             _WORKER.run(["extract_multi", "--frames_npy", str(in_npy), "--out_dir", str(work_dir), "--fps", str(fps),
                          "--max_people", str(max_people), "--cal_steps", str(cal_steps), "--temp_steps", str(temp_steps),
                          *(["--fast_landmarks"] if fast_landmarks else []),
+                         *(["--masks_npy", str(mask_npy)] if masks is not None else []),
+                         *(["--shot_cuts"] if shot_cuts else []),
                          "--expr_freedom", str(expression_freedom), "--smoothing", str(temporal_smoothing)],
                         keep_models_loaded=keep_models_loaded, progress=progress)
         finally:
             in_npy.unlink(missing_ok=True)
+            mask_npy.unlink(missing_ok=True)
     return [work_dir / p["npz"] for p in json.loads(done.read_text())]
+
+
+def _person_masks(masks: list, T: int, W_s: int, H_s: int) -> np.ndarray | None:
+    """ComfyUI MASKs (one per person, [B, H, W] or [H, W]) as uint8 [P, T, H_s, W_s]; one frame = every frame."""
+    masks = [m for m in masks if m is not None]
+    if not masks:
+        return None
+    import cv2
+
+    out = np.zeros((len(masks), T, H_s, W_s), np.uint8)
+    for p, m in enumerate(masks):
+        a = m.detach().float().cpu().numpy() if torch.is_tensor(m) else np.asarray(m, np.float32)
+        if a.ndim == 2:
+            a = a[None]
+        if a.shape[0] not in (1, T):
+            raise ValueError(f"person_{p + 1}_mask has {a.shape[0]} frames, the video has {T}.")
+        for t in range(T):
+            out[p, t] = cv2.resize((a[min(t, a.shape[0] - 1)] > 0.5).astype(np.uint8) * 255, (W_s, H_s),
+                                   interpolation=cv2.INTER_NEAREST)
+    return out
+
+
+def _hide_absent(verts: np.ndarray, npz: str | Path) -> np.ndarray:
+    """Frames where the person was not seen: every vertex on one point, so nothing is drawn."""
+    d = np.load(npz)
+    if "present" not in d.files:
+        return verts
+    present = d["present"].astype(bool)[: len(verts)]
+    if present.all():
+        return verts
+    verts = verts.copy()
+    gone = np.nonzero(~present)[0]
+    verts[gone] = verts[gone].mean(axis=1, keepdims=True)
+    return verts
 
 
 class MFM_GNMExtractMultiPerson:
@@ -1081,7 +1127,7 @@ class MFM_GNMExtractMultiPerson:
             "required": {
                 "images": ("IMAGE", {"tooltip": "Video frames with up to max_people visible faces."}),
                 "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.001}),
-                "max_people": ("INT", {"default": 2, "min": 1, "max": 4, "tooltip": "People are found in the FIRST frame and numbered left to right: person 1 = blue = <Picture 1> / <Subject 1>, person 2 = red = <Picture 2> / <Subject 2> (the multi-person training convention)."}),
+                "max_people": ("INT", {"default": 2, "min": 1, "max": 4, "tooltip": "People are found in the FIRST frame and numbered left to right: person 1 = <Picture 1> / <Subject 1>, person 2 = <Picture 2> / <Subject 2>. Every person is drawn in the Mesh Options color_mode."}),
                 "cal_steps": ("INT", {"default": 150, "min": 50, "max": 1000, "step": 50}),
                 "temp_steps": ("INT", {"default": 200, "min": 50, "max": 1200, "step": 50}),
                 "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64}),
@@ -1089,38 +1135,49 @@ class MFM_GNMExtractMultiPerson:
                 "keep_models_loaded": ("BOOLEAN", {"default": False}),
             },
             "optional": {
-                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Which mesh parts to draw (color_mode is replaced by the per-person colors)."}),
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Which mesh parts to draw and how. Every person is drawn in its color_mode (gnm_studio = the Face Motion v2 look)."}),
                 "expression_freedom": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 100.0, "step": 0.5}),
                 "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1}),
+                "person_1_mask": ("MASK", {"tooltip": "Optional: where person 1 is on each frame (e.g. Super SAM Segment with person 1's picture as reference_image, then Super SAM Video Track). Picks whose face gets mesh 1, follows them through exits and cuts, and hides the mesh on frames where the mask is empty. With masks, the number of people = the number of masks."}),
+                "person_2_mask": ("MASK", {"tooltip": "Optional: the same for person 2 (<Picture 2>)."}),
+                "when_lost": (["hide", "estimate"], {"default": "hide", "tooltip": "Frames where a person is not seen (turned away, out of frame, another shot): hide = draw no mesh there; estimate = draw the pose the fit bridges from the frames around."}),
+                "shot_cuts": ("BOOLEAN", {"default": True, "tooltip": "Find camera cuts and look for every person again after each one (a person may come back elsewhere in the frame)."}),
             },
         }
 
     def extract(self, images, fps, max_people, cal_steps, temp_steps, max_width, fast_landmarks,
-                keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0):
+                keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0,
+                person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True):
         progress = _Progress()
         frames_u8 = _tensor_to_uint8(images)
         T, H, W = frames_u8.shape[:3]
         W_s, H_s = _work_size(W, H, max_width)
         frames_work = _resize_frames(frames_u8, W_s, H_s)
         del frames_u8
-        paths = _fit_people(frames_work, fps, max_people, cal_steps, temp_steps, fast_landmarks,
-                            float(expression_freedom), float(temporal_smoothing), True, progress.sub(0.0, 0.85))
+        masks = _person_masks([person_1_mask, person_2_mask], T, W_s, H_s)
+        paths = _fit_people(frames_work, fps, max_people if masks is None else len(masks), cal_steps, temp_steps,
+                            fast_landmarks, float(expression_freedom), float(temporal_smoothing), True,
+                            progress.sub(0.0, 0.85), masks=masks, shot_cuts=bool(shot_cuts))
         verts = [_pose_vertices(str(p), "original", 0.8, 42, 1.0, "", True, None) for p in paths]
+        if when_lost == "hide":
+            verts = [_hide_absent(v, p) for v, p in zip(verts, paths)]
         if not keep_models_loaded:
             _WORKER.stop()
         d = np.load(paths[0])
         fx = float(d["intrinsics"][0, 0])
         opts = _opts(render_options)
         topo1 = _topology()
-        topo = mfm_render.repeat_topology(topo1, len(paths))
-        vcol = np.concatenate([mfm_render.person_vertex_colors(topo1, k) for k in range(len(paths))])
         mm = _comfy_mm()
         dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        topo = mfm_render.repeat_topology(topo1, len(paths))
+        # Every person is drawn in the Mesh Options color_mode (gnm_studio for Face Motion v2).
+        vcol = np.tile(topo1.vertex_colors(opts), (len(paths), 1))
         r = mfm_render.GNMRenderer(topo, opts, dev, vertex_colors=vcol)
         allv = torch.from_numpy(np.concatenate(verts, axis=1))
         mo, ov = r.render(allv, fx, W_s, H_s, torch.from_numpy(frames_work))
         progress(1.0)
-        people = {"npz_paths": [str(p) for p in paths], "colors": [mfm_render.PERSON_PALETTES[k % 4]["name"] for k in range(len(paths))]}
+        people = {"npz_paths": [str(p) for p in paths], "colors": [mfm_render.PERSON_PALETTES[k % 4]["name"] for k in range(len(paths))],
+                  "present": [np.load(p)["present"].astype(bool).tolist() if "present" in np.load(p).files else None for p in paths]}
         return (_uint8_to_tensor(mo), _uint8_to_tensor(ov), people, len(paths))
 
 

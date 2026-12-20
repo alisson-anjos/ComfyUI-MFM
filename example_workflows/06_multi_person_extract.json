@@ -1,7 +1,7 @@
 {
  "id": "06_multi_person_extract",
  "revision": 0,
- "last_node_id": 8,
+ "last_node_id": 9,
  "last_link_id": 10,
  "nodes": [
   {
@@ -173,7 +173,9 @@
     true,
     false,
     1.0,
-    1.0
+    1.0,
+    "hide",
+    true
    ]
   },
   {
@@ -409,6 +411,28 @@
    "title": "How to use",
    "color": "#432",
    "bgcolor": "#653"
+  },
+  {
+   "id": 9,
+   "type": "MarkdownNote",
+   "pos": [
+    380,
+    -470
+   ],
+   "size": [
+    560,
+    640
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "properties": {},
+   "title": "Guide mesh settings (fast / high quality)",
+   "widgets_values": [
+    "### Guide mesh: settings\n\n**Fast** (previews, quick tests)\n- fast_landmarks **on** · cal_steps **150** · temp_steps **200–400** · max_width **768–1024**\n- temporal_smoothing **1.0** · expression_freedom **1.0**\n\n**High quality** (final renders, fast talking, big laughs)\n- fast_landmarks **off** (extra landmark refinement: mouth and eyes)\n- temp_steps **600–800** (more faithful expression, time grows linearly)\n- cal_steps **300** (head shape, when the face is rarely frontal)\n- temporal_smoothing **0.5–0.7** (quicker mouth; lower can jitter)\n- expression_freedom **2–3** (wider expressions; too high deforms)\n- max_width: raise only if the face is small in a large video\n\n**Presence and cuts**\n- when_lost **hide**: no mesh where the person is not seen (another shot, out of frame). **estimate**: draw the bridged pose (long occlusions, e.g. a pillow over the face).\n- shot_cuts **on**: after each camera cut the person is searched for again.\n- person_1_mask / person_2_mask (optional): pick whose face gets which mesh, e.g. Super SAM Segment (Advanced) with that person's picture as reference_image + Super SAM Video Track.\n\nEvery mesh is drawn in the Mesh look color (gnm_studio, the Face Motion v2 look), up to 2 people, numbered left to right where first seen: left = <Picture 1>, right = <Picture 2>. Changing any setting re-runs the fit (the cache keys on them)."
+   ]
   }
  ],
  "links": [

@@ -22,7 +22,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
 | `03_retarget_motion_to_image` | A video's face motion applied to a picture (output at the picture's size) |
 | `04_bake_face_texture` | A face photo baked into the UV map, then used as the mesh texture |
 | `05_head_mesh_over_video` | The mesh drawn over the head(s) of the original video |
-| `06_multi_person_extract` | Several people, one color per person |
+| `06_multi_person_extract` | Several people, drawn in the Mesh Options color |
 | `07_body_and_head_merge` | SAM 3D Body (MHR) body + GNM head as one mesh |
 | `08_wireframe_landmarks` | Google's 729-point face wireframe |
 | `09_vlm_pictures_and_key_frames` | Reference pictures + a few key frames batched for a VLM |
@@ -104,11 +104,15 @@ Draws the mesh over the head(s) of the original video. It handles several people
 - Outputs: `guide` and `head_mask`.
 
 ### MFM GNM v4 Extract Multi-Person (`MFM_GNMExtractMultiPerson`)
-For several people in one video.
-- It finds up to `max_people` faces in the **first frame** and numbers them left to right.
+For one or several people in one video.
+- It finds up to `max_people` faces in the first frame that has a face and numbers them left to right.
 - It tracks them jointly: each person's search region masks the others, so identities do not swap.
-- Each person is fitted separately, and all of them are drawn in one scene: person 1 blue, 2 red, 3 green, 4 gold.
-- Outputs: `mesh_only`, `mesh_overlay`, `people` and `people_count`.
+- **Presence:** a person the tracker loses (turned away, out of frame, too small, another shot) is *absent* on those frames. `when_lost = hide` (default) draws no mesh there; `estimate` draws the pose the fit bridges from the frames around. A tracker blink of a few frames is bridged, and a stray detection of a few frames is ignored, so the mesh does not flicker.
+- **Camera cuts** (`shot_cuts`, on by default): after each cut every person is searched for again in the whole frame, so someone who comes back elsewhere is picked up. Flashes and fades are not cuts.
+- **Taking a person back:** inside their mask when masks are given; otherwise the biggest face for one person, or the face that looks most like them (a coarse color signature) for several.
+- **`person_1_mask` / `person_2_mask` (optional):** where each person is on each frame. They decide whose face gets which mesh (person k = mask k = `<Picture k>`), follow people through exits and cuts, and hide the mesh where a mask is empty. With masks, the number of people is the number of masks. A good source is *Super SAM Segment (Advanced)* with that person's picture as `reference_image`, steadied by *Super SAM Video Track*; any per-frame MASK works.
+- Each person is fitted separately, and all of them are drawn in one scene in the Mesh Options color_mode (gnm_studio is the Face Motion v2 look).
+- Outputs: `mesh_only`, `mesh_overlay`, `people` (with the per-frame presence) and `people_count`.
 
 ### MFM Body (SAM 3D Body / MHR) + GNM Head (`MFM_BodyHeadMerge`)
 A full-body mesh. It takes `mhr_pose_data` from ComfyUI's native *SAM 3D Body* prediction and `mfm_params` from Extract, both run on the same video.
