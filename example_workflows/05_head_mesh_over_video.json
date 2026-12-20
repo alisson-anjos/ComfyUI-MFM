@@ -1,0 +1,459 @@
+{
+ "id": "05_head_mesh_over_video",
+ "revision": 0,
+ "last_node_id": 7,
+ "last_link_id": 9,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadVideo",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    320,
+    400
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      1
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadVideo",
+    "cnr_id": "comfy-core"
+   },
+   "widgets_values": [
+    "example.mp4"
+   ],
+   "title": "Load video (short clip)"
+  },
+  {
+   "id": 2,
+   "type": "GetVideoComponents",
+   "pos": [
+    0,
+    440
+   ],
+   "size": [
+    320,
+    90
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 1
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [
+      2,
+      4
+     ]
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "links": [
+      8
+     ]
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "links": [
+      3,
+      7
+     ]
+    },
+    {
+     "name": "bit_depth",
+     "type": "COMBO",
+     "links": null
+    },
+    {
+     "name": "color_space",
+     "type": "COMBO",
+     "links": null
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "GetVideoComponents",
+    "cnr_id": "comfy-core"
+   },
+   "widgets_values": []
+  },
+  {
+   "id": 3,
+   "type": "MFM_GNMExtractVideo",
+   "pos": [
+    380,
+    0
+   ],
+   "size": [
+    360,
+    380
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 2
+    },
+    {
+     "name": "render_options",
+     "type": "MFM_RENDER_OPTS",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "widget": {
+      "name": "fps"
+     },
+     "link": 3
+    }
+   ],
+   "outputs": [
+    {
+     "name": "mesh_only",
+     "type": "IMAGE",
+     "links": [
+      5
+     ]
+    },
+    {
+     "name": "mesh_overlay",
+     "type": "IMAGE",
+     "links": null
+    },
+    {
+     "name": "mfm_params",
+     "type": "MFM_PARAMS",
+     "links": null
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MFM_GNMExtractVideo",
+    "cnr_id": "comfyui-mfm"
+   },
+   "widgets_values": [
+    24.0,
+    "mesh_only",
+    0.8,
+    42,
+    150,
+    200,
+    768,
+    true,
+    false,
+    "balanced",
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "id": 4,
+   "type": "MFM_HeadCutoutOverlay",
+   "pos": [
+    800,
+    0
+   ],
+   "size": [
+    360,
+    380
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 4
+    },
+    {
+     "name": "mesh_only",
+     "type": "IMAGE",
+     "link": 5
+    },
+    {
+     "name": "extra_mask",
+     "type": "MASK",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "overlay_mesh",
+     "type": "IMAGE",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "guide",
+     "type": "IMAGE",
+     "links": [
+      6
+     ]
+    },
+    {
+     "name": "head_mask",
+     "type": "MASK",
+     "links": null
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MFM_HeadCutoutOverlay",
+    "cnr_id": "comfyui-mfm"
+   },
+   "widgets_values": [
+    "none",
+    0.06,
+    0.35,
+    0.03,
+    2,
+    4,
+    128,
+    2,
+    0.015
+   ]
+  },
+  {
+   "id": 5,
+   "type": "CreateVideo",
+   "pos": [
+    1200,
+    0
+   ],
+   "size": [
+    300,
+    130
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 6
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 8,
+     "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "widget": {
+      "name": "fps"
+     },
+     "link": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      9
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CreateVideo",
+    "cnr_id": "comfy-core"
+   },
+   "widgets_values": [
+    24,
+    "auto",
+    "sRGB",
+    "auto",
+    "none"
+   ]
+  },
+  {
+   "id": 6,
+   "type": "SaveVideo",
+   "pos": [
+    1530,
+    0
+   ],
+   "size": [
+    380,
+    420
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 9
+    },
+    {
+     "name": "format",
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "link": null
+    },
+    {
+     "name": "codec",
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "links": null
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SaveVideo",
+    "cnr_id": "comfy-core"
+   },
+   "widgets_values": [
+    "MFM/head_over_video",
+    "auto",
+    "auto"
+   ]
+  },
+  {
+   "id": 7,
+   "type": "MarkdownNote",
+   "pos": [
+    0,
+    560
+   ],
+   "size": [
+    340,
+    330
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "properties": {},
+   "widgets_values": [
+    "## 5. Head mesh over the original video\n\n**MFM Head Cutout + Mesh Overlay** draws the mesh over the person's head in the original video.\n- `fill = none`: nothing is erased, only the mesh covers the head (`mesh_edge_blur` softens its edge).\n- `gray` / `black` / `blur` / `background`: the head and hair area is erased first (`head_margin`, `hair_extent`, `below_chin`), then the mesh is drawn. `background` builds a clean plate (static cameras).\n- `extra_mask` (optional, e.g. from SAM) adds hats or long hair. Works with several people (one mask per head)."
+   ],
+   "title": "How to use",
+   "color": "#432",
+   "bgcolor": "#653"
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "VIDEO"
+  ],
+  [
+   2,
+   2,
+   0,
+   3,
+   0,
+   "IMAGE"
+  ],
+  [
+   3,
+   2,
+   2,
+   3,
+   2,
+   "FLOAT"
+  ],
+  [
+   4,
+   2,
+   0,
+   4,
+   0,
+   "IMAGE"
+  ],
+  [
+   5,
+   3,
+   0,
+   4,
+   1,
+   "IMAGE"
+  ],
+  [
+   6,
+   4,
+   0,
+   5,
+   0,
+   "IMAGE"
+  ],
+  [
+   7,
+   2,
+   2,
+   5,
+   2,
+   "FLOAT"
+  ],
+  [
+   8,
+   2,
+   1,
+   5,
+   1,
+   "AUDIO"
+  ],
+  [
+   9,
+   5,
+   0,
+   6,
+   0,
+   "VIDEO"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 0.75,
+   "offset": [
+    40,
+    80
+   ]
+  }
+ },
+ "version": 0.4
+}

@@ -1,0 +1,1237 @@
+"""ComfyUI-MFM (Modular Face Motion) nodes for Google GNM v4 + MiniMax-H3 FaceMotion LoRA."""
+from __future__ import annotations
+
+import atexit
+import dataclasses
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from . import bake, body, headcut, mfm_render
+
+log = logging.getLogger("ComfyUI-MFM")
+
+WORKER_SCRIPT = Path(__file__).resolve().parent / "gnm_worker.py"
+CACHE_DIR = Path(tempfile.gettempdir()) / "comfyui_mfm_cache"
+EXIT_NO_GPU = 17
+GPU_START_RETRIES = 3
+# VRAM the JAX fitter may need; ComfyUI frees only this much (not every model).
+FIT_VRAM_BYTES = 3 * 1024 ** 3
+
+
+def _cache_root() -> Path:
+    try:
+        import folder_paths
+
+        root = Path(folder_paths.models_dir) / "mfm_gnm_v4"
+    except Exception:
+        root = Path(__file__).resolve().parent / "models"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _resolve_gnm_python() -> str:
+    env_py = os.environ.get("MFM_GNM_PYTHON", "").strip()
+    if env_py and Path(env_py).exists():
+        return env_py
+    venv = Path.home() / ".venvs" / "gnm_v4"
+    for venv_py in (venv / "bin" / "python", venv / "Scripts" / "python.exe"):
+        if venv_py.exists():
+            return str(venv_py)
+    return sys.executable
+
+
+def _comfy_mm():
+    try:
+        import comfy.model_management as mm
+
+        return mm
+    except Exception:
+        return None
+
+
+def _interrupted() -> bool:
+    mm = _comfy_mm()
+    try:
+        return bool(mm and mm.processing_interrupted())
+    except Exception:
+        return False
+
+
+class _Progress:
+    """Maps worker progress (0..1) onto a ComfyUI progress bar."""
+
+    def __init__(self, lo: float = 0.0, hi: float = 1.0, steps: int = 1000):
+        self.lo, self.hi, self.steps = lo, hi, steps
+        try:
+            import comfy.utils
+
+            self.bar = comfy.utils.ProgressBar(steps)
+        except Exception:
+            self.bar = None
+
+    def sub(self, lo: float, hi: float) -> "_Progress":
+        child = _Progress.__new__(_Progress)
+        child.lo = self.lo + (self.hi - self.lo) * lo
+        child.hi = self.lo + (self.hi - self.lo) * hi
+        child.steps, child.bar = self.steps, self.bar
+        return child
+
+    def __call__(self, frac: float) -> None:
+        if self.bar is not None:
+            v = self.lo + (self.hi - self.lo) * max(0.0, min(1.0, frac))
+            self.bar.update_absolute(int(v * self.steps), self.steps)
+
+
+class GNMWorker:
+    """The GNM v4 worker process (its own venv): start, retry, stream progress, stop."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self.backend = "?"
+        self.cpu_only = False
+        self.lock = threading.Lock()
+
+    def _env(self) -> dict:
+        env = os.environ.copy()
+        env.setdefault("OMP_NUM_THREADS", str(max(1, os.cpu_count() or 4)))
+        env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+        env.setdefault("XLA_FLAGS", "--xla_gpu_autotune_level=0")
+        env["MFM_CACHE_ROOT"] = str(_cache_root())
+        env["PYTHONUNBUFFERED"] = "1"
+        if self.cpu_only:
+            env["MFM_ALLOW_CPU"] = "1"
+            env["JAX_PLATFORMS"] = "cpu"
+        return env
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self) -> None:
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        if self.alive():
+            return
+        for attempt in range(GPU_START_RETRIES + 1):
+            if attempt == GPU_START_RETRIES and not self.cpu_only:
+                log.warning("[MFM] JAX could not start on the GPU after %d tries; using the CPU.", attempt)
+                self.cpu_only = True
+            self.proc = subprocess.Popen(
+                [_resolve_gnm_python(), "-u", str(WORKER_SCRIPT), "daemon"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=self._env(),
+                bufsize=1,
+            )
+            tail: list[str] = []
+            assert self.proc.stdout is not None
+            for line in self.proc.stdout:
+                if line.startswith("__MFM_READY__"):
+                    self.backend = line.split()[1] if len(line.split()) > 1 else "?"
+                    log.info("[MFM] GNM worker ready (JAX on %s).", self.backend)
+                    return
+                tail = (tail + [line])[-40:]
+            code = self.proc.wait()
+            self.proc = None
+            if code == EXIT_NO_GPU:
+                log.warning("[MFM] JAX CUDA failed to start (attempt %d); restarting the worker.", attempt + 1)
+                continue
+            raise RuntimeError(f"ComfyUI-MFM worker failed to start (exit {code}):\n" + "".join(tail))
+        raise RuntimeError("ComfyUI-MFM worker could not start.")
+
+    def _request(self, cmd_args: list[str], progress: _Progress | None) -> None:
+        self.start()
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(cmd_args) + "\n")
+        self.proc.stdin.flush()
+
+        stop_watch = threading.Event()
+
+        def watch():  # kill the worker when the user presses Cancel
+            while not stop_watch.wait(0.5):
+                if _interrupted():
+                    self.stop()
+                    return
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        tail: list[str] = []
+        try:
+            for line in self.proc.stdout:
+                if line.startswith("__MFM_PROGRESS__"):
+                    parts = line.split(maxsplit=2)
+                    if progress is not None and len(parts) >= 2:
+                        try:
+                            progress(float(parts[1]))
+                        except ValueError:
+                            pass
+                    continue
+                if line.startswith("__MFM_RESULT__"):
+                    res = json.loads(line[len("__MFM_RESULT__"):])
+                    if not res.get("ok"):
+                        raise RuntimeError(f"ComfyUI-MFM worker failed:\n{res.get('error', '')}")
+                    return
+                if line.startswith("[MFM]"):
+                    log.info(line.rstrip())
+                tail = (tail + [line])[-40:]
+        finally:
+            stop_watch.set()
+        mm = _comfy_mm()
+        if _interrupted() and mm is not None:
+            mm.throw_exception_if_processing_interrupted()
+        self.stop()
+        raise RuntimeError("ComfyUI-MFM worker exited unexpectedly:\n" + "".join(tail))
+
+    def run(self, cmd_args: list[str], keep_models_loaded: bool, progress: _Progress | None = None) -> None:
+        with self.lock:
+            mm = _comfy_mm()
+            if mm is not None and not self.cpu_only:
+                try:  # make room for JAX without unloading every model
+                    mm.free_memory(FIT_VRAM_BYTES, mm.get_torch_device())
+                except Exception:
+                    pass
+            try:
+                try:
+                    self._request(cmd_args, progress)
+                except RuntimeError as e:
+                    msg = str(e)
+                    oom = "RESOURCE_EXHAUSTED" in msg or "out of memory" in msg.lower()
+                    if not oom or self.cpu_only:
+                        raise
+                    log.warning("[MFM] GPU has no room for the GNM fitter; retrying on the CPU.")
+                    self.stop()
+                    self.cpu_only = True
+                    try:
+                        self._request(cmd_args, progress)
+                    finally:
+                        self.cpu_only = False
+                        self.stop()
+            finally:
+                if not keep_models_loaded:
+                    self.stop()
+
+
+_WORKER = GNMWorker()
+atexit.register(_WORKER.stop)
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def _tensor_to_uint8(images: torch.Tensor) -> np.ndarray:
+    return (images.detach().clamp(0, 1) * 255.0).round().to(torch.uint8).cpu().numpy() if images.dtype != torch.uint8 else images.cpu().numpy()
+
+
+def _uint8_to_tensor(arr) -> torch.Tensor:
+    t = arr if isinstance(arr, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(arr))
+    return t.to(torch.float32).div_(255.0)
+
+
+def _work_size(W: int, H: int, max_width: int) -> tuple[int, int]:
+    if max_width > 0 and W > max_width:
+        scale = max_width / float(W)
+        W_s, H_s = max(64, int(round(W * scale))), max(64, int(round(H * scale)))
+        return W_s - W_s % 2, H_s - H_s % 2
+    return W - W % 2, H - H % 2
+
+
+def _resize_frames(frames: np.ndarray, W_s: int, H_s: int) -> np.ndarray:
+    T, H, W = frames.shape[:3]
+    if (W, H) == (W_s, H_s):
+        return frames
+    if W_s <= W and H_s <= H and (W > W_s or H > H_s) and (W - W_s > 1 or H - H_s > 1):
+        import cv2
+
+        out = np.empty((T, H_s, W_s, 3), dtype=np.uint8)
+        for i in range(T):
+            out[i] = cv2.resize(frames[i], (W_s, H_s), interpolation=cv2.INTER_AREA)
+        return out
+    return np.ascontiguousarray(frames[:, :H_s, :W_s])
+
+
+def _hash_frames(frames: np.ndarray) -> "hashlib._Hash":
+    h = hashlib.blake2b(digest_size=16)
+    h.update(str(frames.shape).encode())
+    h.update(memoryview(np.ascontiguousarray(frames)).cast("B"))
+    return h
+
+
+_TOPOLOGY: mfm_render.MeshTopology | None = None
+_RENDERERS: dict[tuple, mfm_render.GNMRenderer] = {}
+
+
+def _topology(need_uvs: bool = False) -> mfm_render.MeshTopology:
+    global _TOPOLOGY
+    if _TOPOLOGY is None or (need_uvs and _TOPOLOGY.triangle_uvs is None):
+        _TOPOLOGY = mfm_render.MeshTopology.load(str(_cache_root() / "topology.npz"))
+    return _TOPOLOGY
+
+
+def _render(verts: np.ndarray, npz_path: str, opts: mfm_render.RenderOptions, background: np.ndarray | None,
+            progress: _Progress | None, size: tuple[int, int] | None = None, texture: dict | None = None):
+    """Rasterize on ComfyUI's GPU; fall back to the CPU only if the GPU has no room.
+
+    `size` (W, H) renders at another resolution than the fit (same framing).
+    """
+    data = np.load(npz_path)
+    fx = float(data["intrinsics"][0, 0])
+    W, H = int(data["size"][0]), int(data["size"][1])
+    if size is not None and tuple(size) != (W, H):
+        fx *= size[0] / float(W)
+        W, H = int(size[0]), int(size[1])
+    v = torch.from_numpy(verts)
+    bg = torch.from_numpy(background) if background is not None else None
+    mm = _comfy_mm()
+    devices = []
+    if mm is not None:
+        devices.append(mm.get_torch_device())
+    elif torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+    devices.append(torch.device("cpu"))
+    cb = (lambda done, total: progress(done / total)) if progress is not None else None
+    last_err = None
+    for dev in dict.fromkeys(devices):
+        try:
+            key = (opts.key(), str(dev), texture["id"] if texture else "")
+            r = _RENDERERS.get(key)
+            if r is None:
+                r = mfm_render.GNMRenderer(_topology(texture is not None), opts, dev, texture)
+                _RENDERERS.clear()
+                _RENDERERS[key] = r
+            return r.render(v, fx, W, H, bg, progress=cb)
+        except torch.OutOfMemoryError as e:
+            last_err = e
+            _RENDERERS.clear()
+            if mm is not None:
+                try:
+                    mm.free_memory(2 * 1024 ** 3, dev)
+                    mm.soft_empty_cache()
+                    return mfm_render.GNMRenderer(_topology(texture is not None), opts, dev, texture).render(v, fx, W, H, bg, progress=cb)
+                except torch.OutOfMemoryError as e2:
+                    last_err = e2
+            log.warning("[MFM] No room on %s for the mesh renderer; trying the next device.", dev)
+            torch.cuda.empty_cache()
+    raise RuntimeError(f"ComfyUI-MFM render failed: {last_err}")
+
+
+_TRACKING = {"accurate": 2, "balanced": 1, "fast": 0}
+
+
+def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: int, fast_landmarks: bool,
+              tracking: str, keep_models_loaded: bool, progress: _Progress | None,
+              expression_freedom: float = 1.0, temporal_smoothing: float = 1.0) -> Path:
+    """Track + fit a clip (uint8 frames already at working size); cached by content and settings."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    h = _hash_frames(frames_work)
+    track_refinement = _TRACKING.get(tracking, 1)
+    h.update(f"v2_{fps:.3f}_{cal_steps}_{temp_steps}_{fast_landmarks}_{track_refinement}".encode())
+    if expression_freedom != 1.0 or temporal_smoothing != 1.0:  # default keeps the old cache keys
+        h.update(f"_ef{expression_freedom:.3f}_sm{temporal_smoothing:.3f}".encode())
+    work_dir = CACHE_DIR / f"fit_{h.hexdigest()}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_npz = work_dir / "gnm_params.npz"
+    if out_npz.exists():
+        return out_npz
+    in_npy = work_dir / "frames.npy"
+    np.save(in_npy, frames_work)
+    try:
+        _WORKER.run(
+            [
+                "extract",
+                "--frames_npy", str(in_npy),
+                "--out_npz", str(work_dir / "gnm_params.tmp.npz"),
+                "--out_verts", str(work_dir / "verts_original_x1.000.npy"),
+                "--fps", str(fps),
+                "--cal_steps", str(cal_steps),
+                "--temp_steps", str(temp_steps),
+                "--max_width", "0",
+                *(["--fast_landmarks"] if fast_landmarks else []),
+                "--track_refinement", str(track_refinement),
+                "--expr_freedom", str(expression_freedom),
+                "--smoothing", str(temporal_smoothing),
+            ],
+            keep_models_loaded=keep_models_loaded,
+            progress=progress,
+        )
+        os.replace(work_dir / "gnm_params.tmp.npz", out_npz)
+    finally:
+        in_npy.unlink(missing_ok=True)
+    return out_npz
+
+
+def _opts(render_options) -> mfm_render.RenderOptions:
+    return mfm_render.RenderOptions.from_dict(render_options)
+
+
+def _texture(render_options) -> dict | None:
+    """Baked face texture attached by MFM GNM v4 Mesh Options (None = the usual colors)."""
+    return (render_options or {}).get("texture")
+
+
+def _identity_args(mode: str, prior_std: float, prior_seed: int, donor: str = "") -> tuple[str, str]:
+    """(worker identity mode, cache signature)."""
+    if mode in ("clean_prior", "prior_swapped_mesh"):
+        return "clean_prior", f"prior_{prior_std:.3f}_{prior_seed}"
+    if mode in ("donor", "donor_npz") and donor:
+        return "donor_npz", f"donor_{hashlib.blake2b(donor.encode(), digest_size=8).hexdigest()}"
+    return "original", "original"
+
+
+def _pose_vertices(npz: str, identity_mode: str, prior_std: float, prior_seed: int, expression_scale: float,
+                   donor: str, keep_models_loaded: bool, progress: _Progress | None) -> np.ndarray:
+    """Posed camera-space vertices for an identity, cached next to the params."""
+    mode, sig = _identity_args(identity_mode, prior_std, prior_seed, donor)
+    stem = Path(npz).stem
+    prefix = "" if stem == "gnm_params" else f"{stem}_"  # several people share one folder; single keeps old names
+    out = Path(npz).with_name(f"{prefix}verts_{sig}_x{expression_scale:.3f}.npy")
+    if not out.exists():
+        tmp = out.with_suffix(".tmp.npy")
+        _WORKER.run(
+            [
+                "rerender", "--in_npz", npz, "--out_verts", str(tmp),
+                "--identity_mode", mode, "--prior_std", str(prior_std), "--prior_seed", str(prior_seed),
+                "--donor_npz", donor, "--expression_scale", str(expression_scale),
+            ],
+            keep_models_loaded=keep_models_loaded,
+            progress=progress,
+        )
+        os.replace(tmp, out)
+    return np.load(out)
+
+
+# --------------------------------------------------------------------------
+# Nodes
+# --------------------------------------------------------------------------
+
+class MFM_GNMMeshOptions:
+    """Choose which parts of the GNM v4 head mesh are drawn, and how."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "build"
+    RETURN_TYPES = ("MFM_RENDER_OPTS",)
+    RETURN_NAMES = ("render_options",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        d = mfm_render.RenderOptions()
+        return {
+            "required": {
+                "head_cut": (list(mfm_render.HEAD_CUTS), {"default": d.head_cut, "tooltip": "head: head without neck (the FaceMotion LoRA training look). head_and_neck: full GNM head mesh with neck. face_only: face mask + eyes + mouth only."}),
+                "show_eyes": ("BOOLEAN", {"default": d.show_eyes, "tooltip": "Eyeballs: sclera, iris and pupil."}),
+                "show_eye_shells": ("BOOLEAN", {"default": d.show_eye_shells, "tooltip": "Transparent cornea/eye exterior shells (hidden in the training look; they cover the pupils)."}),
+                "show_mouth_interior": ("BOOLEAN", {"default": d.show_mouth_interior, "tooltip": "Teeth, gums, tongue and the inner mouth."}),
+                "show_ears": ("BOOLEAN", {"default": d.show_ears, "tooltip": "Ears."}),
+                "color_mode": (list(mfm_render.COLOR_MODES), {"default": d.color_mode, "tooltip": "silky_blue: the FaceMotion LoRA training look. regions: a distinct color per face region. normals: camera-space normal map (no lighting). flat_gray: neutral gray clay."}),
+                "shadows": ("BOOLEAN", {"default": d.shadows, "tooltip": "Cast shadows from the key light (on in the training look)."}),
+                "supersample": ("INT", {"default": d.supersample, "min": 1, "max": 4, "tooltip": "Anti-aliasing samples per pixel side (3 = 9 samples). Higher is smoother and slower."}),
+                "renderer": (["gpu", "mitsuba_cpu"], {"default": "gpu", "tooltip": "gpu: PyTorch rasterizer on ComfyUI's GPU (fast, matches the original look). mitsuba_cpu: the original Mitsuba CPU renderer (slow; ignores every option above)."}),
+            },
+            "optional": {
+                "texture": ("MFM_TEXTURE", {"tooltip": "Optional baked face (MFM GNM v4 Bake Face Texture): the mesh is drawn with that person's skin instead of color_mode. GPU renderer only."}),
+            },
+        }
+
+    def build(self, head_cut, show_eyes, show_eye_shells, show_mouth_interior, show_ears, color_mode, shadows, supersample, renderer,
+              texture=None):
+        opts = {
+            "head_cut": head_cut, "show_eyes": show_eyes, "show_eye_shells": show_eye_shells,
+            "show_mouth_interior": show_mouth_interior, "show_ears": show_ears, "color_mode": color_mode,
+            "shadows": shadows, "supersample": supersample, "renderer": renderer,
+        }
+        if texture is not None:
+            opts["texture"] = texture
+        return (opts,)
+
+
+def _mitsuba_requested(render_options) -> bool:
+    return bool(render_options) and render_options.get("renderer") == "mitsuba_cpu"
+
+
+class MFM_GNMExtractVideo:
+    """Extract a GNM v4 head mesh video, 729 2D landmarks and .npz params from a ComfyUI IMAGE batch."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "extract"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE", {"tooltip": "Input driving video frames (e.g. from VHS Load Video)."}),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.5, "tooltip": "Frame rate of the driving video (used for temporal smoothness)."}),
+                "render_mode": (
+                    ["mesh_only", "prior_swapped_mesh"],
+                    {
+                        "default": "mesh_only",
+                        "tooltip": "mesh_only: fitted head shape. prior_swapped_mesh: replaces head shape with a clean random prior N(0, prior_std) while keeping 100% of expressions/pose (reduces head-shape bias!).",
+                    },
+                ),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "Standard deviation of the Gaussian prior identity when render_mode=prior_swapped_mesh (0.80 = clean natural variation)."}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647, "tooltip": "Random seed for sampling the clean prior head shape."}),
+                "cal_steps": ("INT", {"default": 150, "min": 50, "max": 1000, "step": 50, "tooltip": "Calibration fitting steps (identity + camera on 32 keyframes). 100–150 is enough with the GMR warm start; 300 for extreme profiles."}),
+                "temp_steps": ("INT", {"default": 200, "min": 50, "max": 1200, "step": 50, "tooltip": "Temporal fitting steps. The whole clip is fitted at once on the GPU, so the cost barely grows with the number of frames."}),
+                "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64, "tooltip": "Max processing/render width in pixels (0 = native). 512–768 suits 480p/512p H3 video."}),
+                "fast_landmarks": ("BOOLEAN", {"default": True, "tooltip": "ON (recommended): skips the second landmark refinement pass. Turn OFF only for extreme micro-expressions."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "ON: keeps the GNM worker (models + compiled fitter) alive between runs, saving ~10–25 s per video. OFF: stops it after each run to free its RAM/VRAM."}),
+                "tracking": (["balanced", "fast", "accurate"], {"default": "balanced", "tooltip": "Landmark ROI refinement passes per frame while tracking. accurate: 2 (Google default). balanced: 1, ~40% faster tracking, landmarks within ~0.1 px median. fast: 0."}),
+            },
+            "optional": {
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional: which mesh parts to draw and how (MFM GNM v4 Mesh Options). Default = FaceMotion training look."}),
+                "expression_freedom": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 100.0, "step": 0.5, "tooltip": "Divides the expression prior weight. 1 = official. 10 lets the fit follow extreme expressions (grimaces, wide mouths) at the cost of a little more jitter."}),
+                "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1, "tooltip": "Scales the temporal vertex velocity/acceleration terms. 1 = official. 0.3-0.5 keeps fast changes (quick mouth/brow moves); higher = smoother."}),
+            },
+        }
+
+    def extract(self, images, fps, render_mode, prior_std, prior_seed, cal_steps, temp_steps, max_width,
+                fast_landmarks=True, keep_models_loaded=False, tracking="balanced", render_options=None,
+                expression_freedom=1.0, temporal_smoothing=1.0):
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        progress = _Progress()
+        frames_u8 = _tensor_to_uint8(images)
+        T, H, W = frames_u8.shape[:3]
+        W_s, H_s = _work_size(W, H, max_width)
+        frames_work = _resize_frames(frames_u8, W_s, H_s)
+        del frames_u8
+
+        mitsuba = _mitsuba_requested(render_options)
+        id_mode = "clean_prior" if render_mode == "prior_swapped_mesh" else "original"
+        out_npz = _fit_clip(frames_work, fps, cal_steps, temp_steps, fast_landmarks, tracking,
+                            keep_models_loaded or mitsuba, progress.sub(0.0, 0.9),
+                            float(expression_freedom), float(temporal_smoothing))
+
+        verts = _pose_vertices(str(out_npz), id_mode, prior_std, prior_seed, 1.0, "", keep_models_loaded or mitsuba, progress.sub(0.9, 0.92))
+        if mitsuba:
+            mo, ov = self._mitsuba(out_npz, verts, frames_work, keep_models_loaded)
+        else:
+            mo, ov = _render(verts, str(out_npz), _opts(render_options), frames_work, progress.sub(0.92, 1.0),
+                             texture=_texture(render_options))
+        progress(1.0)
+        return (_uint8_to_tensor(mo), _uint8_to_tensor(ov), {"npz_path": str(out_npz)})
+
+    @staticmethod
+    def _mitsuba(out_npz: Path, verts: np.ndarray, frames: np.ndarray, keep_models_loaded: bool):
+        d = out_npz.parent
+        vp, bg, mo, ov = d / "mitsuba_verts.npy", d / "mitsuba_bg.npy", d / "mitsuba_mo.npy", d / "mitsuba_ov.npy"
+        np.save(vp, verts)
+        np.save(bg, frames)
+        try:
+            _WORKER.run(["mitsuba", "--in_npz", str(out_npz), "--verts", str(vp), "--bg_npy", str(bg),
+                         "--out_mesh_only", str(mo), "--out_overlay", str(ov)], keep_models_loaded=keep_models_loaded)
+            return np.load(mo), np.load(ov)
+        finally:
+            for p in (vp, bg, mo, ov):
+                p.unlink(missing_ok=True)
+
+
+class MFM_GNMIdentitySwap:
+    """Fast re-render from MFM_PARAMS: swap head shape to a clean prior or donor identity, and scale expression."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "rerender"
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("mesh_only",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mfm_params": ("MFM_PARAMS", {"tooltip": "Connect from MFM GNM v4 Extract (re-renders in seconds without re-running tracking or fitting)."}),
+                "identity_mode": (
+                    ["clean_prior", "original", "donor"],
+                    {
+                        "default": "clean_prior",
+                        "tooltip": "clean_prior: neutral synthetic head shape N(0, prior_std) to avoid head-shape bias. original: fitted head. donor: borrow head shape from donor_params.",
+                    },
+                ),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "Gaussian spread for clean_prior head shape (0.0 = mean template head, 0.80 = natural random head)."}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647, "tooltip": "Random seed for clean_prior identity."}),
+                "expression_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.5, "step": 0.05, "tooltip": "Multiplier for facial expression intensity (1.0 = original, 1.2–1.4 = more expressive, 0.7 = subtler)."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "ON: keeps the GNM worker warm for instant re-renders when tweaking seeds/expression_scale. OFF: stops it after each run."}),
+            },
+            "optional": {
+                "donor_params": ("MFM_PARAMS", {"tooltip": "Optional second MFM_PARAMS to borrow head shape from when identity_mode=donor."}),
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional: which mesh parts to draw and how (MFM GNM v4 Mesh Options)."}),
+            },
+        }
+
+    def rerender(self, mfm_params, identity_mode, prior_std, prior_seed, expression_scale,
+                 keep_models_loaded=False, donor_params=None, render_options=None):
+        progress = _Progress()
+        npz = mfm_params["npz_path"]
+        donor = donor_params["npz_path"] if (donor_params and "npz_path" in donor_params) else ""
+        mitsuba = _mitsuba_requested(render_options)
+        verts = _pose_vertices(npz, identity_mode, prior_std, prior_seed, expression_scale, donor,
+                               keep_models_loaded or mitsuba, progress.sub(0.0, 0.5))
+        if mitsuba:
+            mo, _ = self._mitsuba_black(npz, verts, keep_models_loaded)
+        else:
+            mo, _ = _render(verts, npz, _opts(render_options), None, progress.sub(0.5, 1.0),
+                            texture=_texture(render_options))
+        progress(1.0)
+        return (_uint8_to_tensor(mo),)
+
+    @staticmethod
+    def _mitsuba_black(npz: str, verts: np.ndarray, keep_models_loaded: bool):
+        d = np.load(npz)
+        W, H = int(d["size"][0]), int(d["size"][1])
+        black = np.zeros((verts.shape[0], H, W, 3), dtype=np.uint8)
+        return MFM_GNMExtractVideo._mitsuba(Path(npz), verts, black, keep_models_loaded)
+
+
+class MFM_GNMRetargetToImage:
+    """Fit the head in a reference image, then drive it with the motion of another video.
+
+    The mesh video comes out at the reference image's size and framing, and its
+    first frame lines up with the reference: the guide an FFP (first-frame)
+    LoRA needs.
+    """
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "retarget"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "reference_params")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "reference_image": ("IMAGE", {"tooltip": "The image whose head (identity, position, size, pose) the mesh keeps. For FFP: the first frame of the video to generate. Only the first image of the batch is used."}),
+                "driving_params": ("MFM_PARAMS", {"tooltip": "mfm_params of the driving video, from MFM GNM v4 Extract."}),
+                "expression": (["blend", "absolute", "relative", "reference"], {"default": "blend", "tooltip": "blend (FFP default): frame 0 has the reference's own expression, then it eases into the driving expressions as they are over blend_frames (an open mouth in the guide opens). absolute: the driving expressions from frame 0. relative: the reference's own expression plus the driving changes since its first frame (frame 0 matches the reference, but an expression already present at the start is lost). reference: frozen reference expression."}),
+                "expression_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.5, "step": 0.05, "tooltip": "Multiplier for the transferred expression changes."}),
+                "head_motion": (["relative", "absolute", "off"], {"default": "relative", "tooltip": "relative (FFP default): frame 0 is exactly the reference's head pose, place and size; the guide's rotation, movement and zoom since its first frame are applied from there. absolute: the guide's head orientation as is (frame 0 will not match a tilted reference). off: the head stays in the reference pose."}),
+                "translation_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 3.0, "step": 0.05, "tooltip": "Multiplier for the head movement (metric, camera space). 0 = rotate in place."}),
+                "eyes": (["blend", "absolute", "relative", "reference"], {"default": "blend", "tooltip": "Eye rotation (gaze): blend (from the reference's gaze into the guide's), absolute, relative to the guide's first frame, or frozen."}),
+                "identity_mode": (["original", "clean_prior", "driving"], {"default": "original", "tooltip": "Head shape: original = fitted from the reference image; clean_prior = random neutral shape N(0, prior_std); driving = the driving person's shape."}),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
+                "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64, "tooltip": "Max width for fitting the reference image (0 = native). The output is always rendered at the reference image's own size."}),
+                "cal_steps": ("INT", {"default": 300, "min": 50, "max": 1000, "step": 50, "tooltip": "Fitting steps for the reference image (one image: cheap, more steps = better shape)."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "Keep the GNM worker alive between runs."}),
+                "blend_frames": ("INT", {"default": 12, "min": 1, "max": 120, "tooltip": "With blend: frames to go from the reference's expression/gaze to the guide's."}),
+            },
+            "optional": {
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional: which mesh parts to draw and how (MFM GNM v4 Mesh Options)."}),
+            },
+        }
+
+    def retarget(self, reference_image, driving_params, expression, expression_scale, head_motion, translation_scale,
+                 eyes, identity_mode, prior_std, prior_seed, max_width, cal_steps, keep_models_loaded=False,
+                 blend_frames=12, render_options=None):
+        progress = _Progress()
+        ref = reference_image[:1]
+        H0, W0 = ref.shape[1:3]
+        # Video models need sizes divisible by 32 (MiniMax-H3: 16x VAE x 2x2 patches); round the
+        # reference to the nearest valid size so the guide never breaks the sampler.
+        Hr, Wr = max(32, round(H0 / 32) * 32), max(32, round(W0 / 32) * 32)
+        if (Hr, Wr) != (H0, W0):
+            log.info("[MFM] Retarget: reference %dx%d resized to %dx%d (multiple of 32)", W0, H0, Wr, Hr)
+            ref = torch.nn.functional.interpolate(ref.movedim(-1, 1).float(), size=(Hr, Wr), mode="bicubic",
+                                                  align_corners=False, antialias=True).movedim(1, -1).clamp(0, 1)
+            H0, W0 = Hr, Wr
+        ref_u8 = _tensor_to_uint8(ref)
+        W_s, H_s = _work_size(W0, H0, max_width)
+        ref_work = _resize_frames(ref_u8, W_s, H_s)
+        # A still is fitted as a 2-frame clip; the fitter machinery is shared with videos.
+        ref_npz = _fit_clip(np.repeat(ref_work, 2, axis=0), 24.0, cal_steps, 50, False, "accurate",
+                            True, progress.sub(0.0, 0.7))
+        drive_npz = driving_params["npz_path"]
+        sig = hashlib.blake2b(
+            f"{drive_npz}|{expression}|{expression_scale:.3f}|{head_motion}|{translation_scale:.3f}|{eyes}|"
+            f"{identity_mode}|{prior_std:.3f}|{prior_seed}|{blend_frames}|v2".encode(), digest_size=10).hexdigest()
+        out = ref_npz.with_name(f"retarget_{sig}.npy")
+        if not out.exists():
+            tmp = out.with_suffix(".tmp.npy")
+            mode = {"clean_prior": "clean_prior", "driving": "driving"}.get(identity_mode, "original")
+            _WORKER.run(
+                ["retarget", "--ref_npz", str(ref_npz), "--drive_npz", drive_npz, "--out_verts", str(tmp),
+                 "--expression", expression, "--expression_scale", str(expression_scale),
+                 "--head_motion", head_motion, "--translation_scale", str(translation_scale), "--eyes", eyes,
+                 "--blend_frames", str(blend_frames),
+                 "--identity_mode", mode, "--prior_std", str(prior_std), "--prior_seed", str(prior_seed)],
+                keep_models_loaded=keep_models_loaded,
+                progress=progress.sub(0.7, 0.8),
+            )
+            os.replace(tmp, out)
+        elif not keep_models_loaded:
+            _WORKER.stop()
+        verts = np.load(out)
+        bg = np.repeat(ref_u8, verts.shape[0], axis=0)
+        mo, ov = _render(verts, str(ref_npz), _opts(render_options), bg, progress.sub(0.8, 1.0), size=(W0, H0),
+                         texture=_texture(render_options))
+        progress(1.0)
+        return (_uint8_to_tensor(mo), _uint8_to_tensor(ov), {"npz_path": str(ref_npz)})
+
+
+class MFM_GNMLandmarks2D:
+    """Render official Google GNM v4 729-point wireframe landmarks (with 637 edges + TURBO confidence)."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "render"
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("landmarks_image",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mfm_params": ("MFM_PARAMS", {"tooltip": "Connect from MFM GNM v4 Extract (renders 729 dense landmarks + 637 official Google wireframe edges)."}),
+                "style": (
+                    ["wireframe_confidence_turbo", "google_wireframe_green", "wireframe_black_bg"],
+                    {
+                        "default": "wireframe_confidence_turbo",
+                        "tooltip": "wireframe_confidence_turbo: TURBO confidence heatmap. google_wireframe_green: classic Google green wireframe. wireframe_black_bg: pure black background guide.",
+                    },
+                ),
+                "circle_radius": ("FLOAT", {"default": 1.8, "min": 0.5, "max": 6.0, "step": 0.2, "tooltip": "Landmark dot radius (auto-scales with image resolution)."}),
+                "line_thickness": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 4.0, "step": 0.5, "tooltip": "Wireframe edge thickness (auto-scales with image resolution)."}),
+            },
+            "optional": {
+                "images": ("IMAGE", {"tooltip": "Optional original video frames to draw the wireframe over. Leave disconnected for a pure black background."}),
+            },
+        }
+
+    def render(self, mfm_params, style, circle_radius, line_thickness, images=None):
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        params_path = mfm_params["npz_path"]
+        with tempfile.TemporaryDirectory(dir=CACHE_DIR) as td:
+            bg_npy = ""
+            if images is not None and style != "wireframe_black_bg":
+                bg_npy = str(Path(td) / "bg.npy")
+                np.save(bg_npy, _tensor_to_uint8(images))
+            out_npy = str(Path(td) / "lm.npy")
+            _WORKER.run(
+                [
+                    "landmarks",
+                    "--in_npz", params_path,
+                    "--bg_npy", bg_npy,
+                    "--out_npy", out_npy,
+                    "--style", style,
+                    "--circle_radius", str(circle_radius),
+                    "--line_thickness", str(line_thickness),
+                ],
+                keep_models_loaded=_WORKER.alive(),
+                progress=_Progress(),
+            )
+            return (_uint8_to_tensor(np.load(out_npy)),)
+
+
+class MFM_H3FaceMotionPrompt:
+    """Build MiniMax-H3 compliant Ref2VA or FFP prompts matching the exact FaceMotion LoRA training format."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "build"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("prompt",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mode": (["Ref2VA", "FFP"], {"default": "Ref2VA", "tooltip": "Ref2VA: studio reference portrait as <Picture 1>. FFP: first video frame as <Picture 1>."}),
+                "trigger": ("STRING", {"default": "face_motion:", "tooltip": "LoRA trigger prefix trained on the FaceMotion dataset (default: face_motion:)."}),
+                "subject_1_desc": (
+                    "STRING",
+                    {
+                        "default": "the person in <Picture 1>",
+                        "multiline": True,
+                        "tooltip": "Concise description of <Subject 1> (keep generic like 'the person in <Picture 1>' to let the reference image drive appearance).",
+                    },
+                ),
+                "scene_action": (
+                    "STRING",
+                    {
+                        "default": "A medium close-up shot with natural lighting, holding a static shot. <Subject 1> performs natural facial expressions and head movements.",
+                        "multiline": True,
+                        "tooltip": "Shot framing, lighting, camera motion, and high-level action (keep short so the 3D mesh guide drives expressions).",
+                    },
+                ),
+                "spoken_dialogue": ("STRING", {"default": "", "multiline": True, "tooltip": "Optional verbatim spoken line — automatically wrapped in MiniMax-H3 <d>[Language] ...</d> tags."}),
+                "language": ("STRING", {"default": "English", "tooltip": "Spoken language tag for <d>[Language] ...</d> (e.g. English, Portuguese, Spanish)."}),
+                "soundscape": ("STRING", {"default": "N/A", "tooltip": "Brief ambient sound description, or N/A if silent."}),
+                "music": ("STRING", {"default": "N/A", "tooltip": "Brief non-diegetic background music description, or N/A if none."}),
+            }
+        }
+
+    def build(self, mode, trigger, subject_1_desc, scene_action, spoken_dialogue, language, soundscape, music):
+        trig = trigger.strip()
+        action = scene_action.strip()
+        dlg = spoken_dialogue.strip()
+        if dlg:
+            speaker = "<Subject 1> (S1)" if mode == "Ref2VA" else "The person (S1)"
+            action = f"{action} {speaker} says: <d>[{language.strip()}] {dlg}</d>"
+
+        snd = soundscape.strip() or "N/A"
+        mus = music.strip() or "N/A"
+
+        if mode == "Ref2VA":
+            sub = subject_1_desc.strip()
+            if not sub.startswith("<Subject 1>"):
+                sub = f"<Subject 1> is {sub}."
+            prompt = (
+                f"{trig}\n"
+                f"subject_definitions:\n{sub}\n"
+                f"detailed_description: Live-action. [Shot 1] {action}\n"
+                f"overall_soundscape: {snd}\n"
+                f"non_diegetic_music: {mus}\n"
+            )
+        else:
+            prompt = (
+                f"{trig}\n"
+                f"For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
+                f"integrated_multimodal_description: [Shot 1] Live-action, {action}\n"
+                f"overall_soundscape: {snd}\n"
+                f"non_diegetic_music: {mus}\n"
+            )
+        return (prompt,)
+
+
+class MFM_HeadCutoutOverlay:
+    """Original video with the person's head erased and the GNM mesh drawn in its place."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "compose"
+    RETURN_TYPES = ("IMAGE", "MASK")
+    RETURN_NAMES = ("guide", "head_mask")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE", {"tooltip": "The original video frames (the same clip the mesh came from)."}),
+                "mesh_only": ("IMAGE", {"tooltip": "mesh_only from MFM GNM v4 Extract / Identity Swap (black background). Resized to the video if needed."}),
+                "fill": (list(headcut.FILLS), {"default": "gray", "tooltip": "What replaces the erased head. gray/black: a flat hole (clearest for a model that has to generate the head). blur: a heavy blur of the original. background: median of the frames where the head is elsewhere (static cameras), inpainted where never visible. none: nothing is erased, the mesh is drawn straight over the original head."}),
+                "head_margin": ("FLOAT", {"default": 0.06, "min": 0.0, "max": 0.5, "step": 0.01, "tooltip": "Dilation around the mesh, as a fraction of the head height (face contour, beard, ears)."}),
+                "hair_extent": ("FLOAT", {"default": 0.35, "min": 0.0, "max": 1.5, "step": 0.05, "tooltip": "How far the mask grows up and sideways to cover hair, as a fraction of the head height. 0 = mesh outline only."}),
+                "below_chin": ("FLOAT", {"default": 0.03, "min": 0.0, "max": 0.5, "step": 0.01, "tooltip": "How far under the mesh's lowest point the mask may reach (keeps the neck and body)."}),
+                "temporal_smooth": ("INT", {"default": 2, "min": 0, "max": 8, "tooltip": "Averages the mask over +-N frames to stop flicker."}),
+                "feather": ("INT", {"default": 4, "min": 0, "max": 64, "tooltip": "Soft edge of the erased area, in pixels."}),
+                "gray_level": ("INT", {"default": 128, "min": 0, "max": 255, "tooltip": "Gray value for fill=gray."}),
+            },
+            "optional": {
+                "extra_mask": ("MASK", {"tooltip": "Optional head/hair mask (e.g. from SAM) added to the computed one; catches long hair, hats, etc."}),
+                "overlay_mesh": ("IMAGE", {"tooltip": "Optional mesh drawn on top instead of mesh_only, e.g. mesh_only of MFM Body + GNM Head (whole body). The head area is still found from mesh_only (head mesh); the overlay mesh's own outline (dilated by body_margin) is erased too."}),
+                "mesh_edge_blur": ("INT", {"default": 2, "min": 0, "max": 32, "tooltip": "Soft edge of the mesh over the video, in pixels (fades inside the mesh outline, no dark halo). 0 = hard edge."}),
+                "body_margin": ("FLOAT", {"default": 0.015, "min": 0.0, "max": 0.2, "step": 0.005, "tooltip": "Dilation around overlay_mesh, as a fraction of the frame height (covers clothes around the body mesh)."}),
+            },
+        }
+
+    def compose(self, images, mesh_only, fill, head_margin, hair_extent, below_chin, temporal_smooth, feather,
+                gray_level, extra_mask=None, overlay_mesh=None, body_margin=0.015, mesh_edge_blur=2):
+        frames = _tensor_to_uint8(images)
+        T, H, W = frames.shape[:3]
+        mesh = _tensor_to_uint8(mesh_only)
+        if len(mesh) != T:
+            raise ValueError(f"MFM Head Cutout: {T} video frames but {len(mesh)} mesh frames; use the same clip.")
+        if mesh.shape[1:3] != (H, W):
+            import cv2
+            mesh = np.stack([cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR) for m in mesh])
+        sil = headcut.mesh_silhouette(mesh)
+        masks = headcut.head_masks(sil, head_margin, hair_extent, below_chin)
+        if extra_mask is not None:
+            em = extra_mask.detach().float().cpu().numpy()
+            if em.ndim == 2:
+                em = em[None]
+            if em.shape[1:] != (H, W):
+                import cv2
+                em = np.stack([cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR) for m in em])
+            em = np.broadcast_to(em, (T, H, W)) if len(em) == 1 else em[:T]
+            masks = np.maximum(masks, (em > 0.5).astype(np.float32))
+        if overlay_mesh is not None:
+            import cv2
+            over = _tensor_to_uint8(overlay_mesh)
+            if len(over) != T:
+                raise ValueError(f"MFM Head Cutout: {T} video frames but {len(over)} overlay_mesh frames; use the same clip.")
+            if over.shape[1:3] != (H, W):
+                over = np.stack([cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR) for m in over])
+            r = max(1, int(round(body_margin * H)))
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+            bsil = headcut.mesh_silhouette(over)
+            masks = np.maximum(masks, np.stack([cv2.dilate(b.astype(np.uint8), k) for b in bsil]).astype(np.float32))
+            mesh = over
+        masks = headcut.smooth_time(masks, temporal_smooth)
+        out = headcut.compose(frames, mesh, masks, fill, gray_level, feather, mesh_edge_blur)
+        return (_uint8_to_tensor(out), torch.from_numpy(headcut.feather(masks, feather)))
+
+
+class MFM_GNMBakeTexture:
+    """Fit the head in a photo and bake that face into a GNM v4 UV texture (optional textured meshes)."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "bake"
+    RETURN_TYPES = ("MFM_TEXTURE", "IMAGE", "IMAGE", "MFM_PARAMS")
+    RETURN_NAMES = ("texture", "uv_map", "preview", "reference_params")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "reference_image": ("IMAGE", {"tooltip": "A photo of the face to bake (frontal works best; the unseen side is mirrored)."}),
+                "uv_size": ("INT", {"default": 1024, "min": 256, "max": 4096, "step": 256, "tooltip": "Texture size (the official GNM UV map is 1024)."}),
+                "mirror_fill": ("BOOLEAN", {"default": True, "tooltip": "Fill the side of the face the photo does not see with the mirrored visible side."}),
+                "max_width": ("INT", {"default": 1024, "min": 0, "max": 3840, "step": 64, "tooltip": "Fit/bake resolution (0 = native). Higher keeps more skin detail."}),
+                "cal_steps": ("INT", {"default": 300, "min": 50, "max": 1000, "step": 50, "tooltip": "Fitting steps for the photo."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "Keep the GNM worker alive between runs."}),
+            },
+        }
+
+    def bake(self, reference_image, uv_size, mirror_fill, max_width, cal_steps, keep_models_loaded=False):
+        progress = _Progress()
+        ref_u8 = _tensor_to_uint8(reference_image[:1])
+        H0, W0 = ref_u8.shape[1:3]
+        W_s, H_s = _work_size(W0, H0, max_width)
+        ref_work = _resize_frames(ref_u8, W_s, H_s)
+        npz = _fit_clip(np.repeat(ref_work, 2, axis=0), 24.0, cal_steps, 50, False, "accurate", True, progress.sub(0.0, 0.7))
+        verts = _pose_vertices(str(npz), "original", 0.8, 42, 1.0, "", keep_models_loaded, progress.sub(0.7, 0.8))
+        d = np.load(npz)
+        fx = float(d["intrinsics"][0, 0])
+        tex = bake.bake(ref_work[0], verts[0], fx, _topology(True), uv_size, mirror_fill)
+        tex["id"] = hashlib.blake2b(tex["uv"].tobytes()[::97] + f"{npz}".encode(), digest_size=8).hexdigest()
+        progress(0.9)
+        opts = mfm_render.RenderOptions()
+        mo, ov = _render(verts[:1], str(npz), opts, ref_work[:1], None, texture=tex)
+        preview = np.concatenate([ref_work[0], ov[0].numpy(), mo[0].numpy()], axis=1)
+        progress(1.0)
+        return (tex, _uint8_to_tensor(tex["uv"][None]), _uint8_to_tensor(preview[None]), {"npz_path": str(npz)})
+
+
+def _render_mesh(topo: mfm_render.MeshTopology, verts: np.ndarray, focal: np.ndarray, W: int, H: int,
+                 opts: mfm_render.RenderOptions, background: np.ndarray | None, texture: dict | None = None):
+    """Render any mesh topology with a per-frame focal (frames sharing a focal are batched)."""
+    mm = _comfy_mm()
+    dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    r = mfm_render.GNMRenderer(topo, opts, dev, texture)
+    T = len(verts)
+    mo = torch.empty((T, H, W, 3), dtype=torch.uint8)
+    ov = torch.empty((T, H, W, 3), dtype=torch.uint8) if background is not None else None
+    keys = np.round(focal, 2)
+    for f in np.unique(keys):
+        idx = np.where(keys == f)[0]
+        bg = torch.from_numpy(background[idx]) if background is not None else None
+        m, o = r.render(torch.from_numpy(verts[idx]), float(f), W, H, bg)
+        mo[idx] = m
+        if ov is not None:
+            ov[idx] = o
+    return mo, ov
+
+
+class MFM_BodyHeadMerge:
+    """Full-body MHR mesh (SAM 3D Body) with the GNM v4 head (detailed expression) in place of its head."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "merge"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "body_only")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mhr_pose_data": ("MHR_POSE_DATA", {"tooltip": "From Run SAM3D Body Prediction (optionally smoothed) on the same video."}),
+                "mfm_params": ("MFM_PARAMS", {"tooltip": "From MFM GNM v4 Extract on the same video. The output uses its working size."}),
+                "person_index": ("INT", {"default": 0, "min": 0, "max": 16, "tooltip": "Which SAM 3D Body detection is the person the GNM head belongs to."}),
+                "mode": (["unified_3d", "overlay_2d"], {"default": "unified_3d", "tooltip": "unified_3d: the GNM head is moved into the body's camera space and both are rendered as one mesh (one depth buffer: hands in front of the face work, one shadow map). overlay_2d: head drawn over the body render."}),
+                "identity_mode": (["original", "clean_prior"], {"default": "original", "tooltip": "Head shape: the fitted one, or a neutral prior N(0, prior_std)."}),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
+                "expression_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.5, "step": 0.05}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False}),
+                "neck_from": (["mhr", "gnm"], {"default": "mhr", "tooltip": "mhr: the GNM head is cut along the jaw and the MHR neck meets it (cleanest seam). gnm: keeps the head cut from Mesh Options (the GNM neck stub)."}),
+                "neck_cut": ("FLOAT", {"default": 1.60, "min": 1.40, "max": 1.70, "step": 0.01, "tooltip": "Height (rest-pose metres) above which the MHR head is removed. Lower = less MHR neck; raise it if a gap shows between the GNM head and the body."}),
+            },
+            "optional": {
+                "images": ("IMAGE", {"tooltip": "Original frames for mesh_overlay (resized to the output size)."}),
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Head look (MFM GNM v4 Mesh Options, texture included). The body uses the same color mode and shadows."}),
+                "body_render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional separate look for the body (only color_mode, shadows and supersample apply)."}),
+            },
+        }
+
+    def merge(self, mhr_pose_data, mfm_params, person_index, mode, identity_mode, prior_std, prior_seed, expression_scale,
+              keep_models_loaded=False, neck_from="mhr", neck_cut=1.60, images=None, render_options=None,
+              body_render_options=None):
+        progress = _Progress()
+        npz = mfm_params["npz_path"]
+        d = np.load(npz)
+        W, H = int(d["size"][0]), int(d["size"][1])
+        head = _pose_vertices(npz, identity_mode, prior_std, prior_seed, expression_scale, "", keep_models_loaded,
+                              progress.sub(0.0, 0.4))
+        bverts, bfocal, valid = body.person_tracks(mhr_pose_data, int(person_index))
+        T = min(len(head), len(bverts))
+        if len(head) != len(bverts):
+            log.warning("[MFM] Body+Head: %d GNM frames vs %d SAM 3D Body frames; using %d.", len(head), len(bverts), T)
+        head, bverts, bfocal, valid = head[:T], bverts[:T], bfocal[:T], valid[:T]
+        Hm, Wm = mhr_pose_data["image_size"]
+        if abs(Wm / Hm - W / H) > 0.02:
+            raise ValueError(f"MFM Body+Head: SAM 3D Body ran on {Wm}x{Hm} but the GNM fit is {W}x{H}; use the same video.")
+        bfocal = bfocal * (W / float(Wm))
+
+        frames = None
+        if images is not None:
+            frames = _resize_frames(_tensor_to_uint8(images[:T]), W, H)
+        ho = _opts(render_options)
+        if neck_from == "mhr":
+            ho = mfm_render.RenderOptions.from_dict({**(render_options or {}), "head_cut": "jaw"})
+        # GNM-specific cuts do not apply to the MHR mesh
+        bo = mfm_render.RenderOptions.from_dict({**(render_options or {}), **(body_render_options or {}),
+                                                 "head_cut": "head_and_neck", "two_sided": True})
+        topo = body.body_topology(mhr_pose_data, drop_head=True, neck_cut=float(neck_cut))
+        tex = _texture(render_options)
+        if mode == "unified_3d":
+            canon = mhr_pose_data.get("canonical_colors") or {}
+            hmask = np.asarray(canon.get("head_mask"), bool) if canon.get("head_mask") is not None else None
+            if hmask is not None and hmask.any():
+                return self._unified(head, float(d["intrinsics"][0, 0]), bverts, bfocal, hmask, topo, ho, bo, tex,
+                                     frames, W, H, progress)
+            log.warning("[MFM] Body+Head: pose data has no MHR head mask; falling back to overlay_2d.")
+        body_mo, _ = _render_mesh(topo, bverts, bfocal, W, H, bo, None)
+        body_mo[torch.from_numpy(~valid)] = 0
+        progress(0.7)
+        if frames is not None:
+            _, body_ov = _render_mesh(topo, bverts, bfocal, W, H, bo, frames)
+            body_ov[torch.from_numpy(~valid)] = torch.from_numpy(frames[~valid])
+        _, mo = _render(head, npz, ho, body_mo.numpy(), progress.sub(0.7, 0.85), texture=tex)
+        ov = mo
+        if frames is not None:
+            _, ov = _render(head, npz, ho, body_ov.numpy(), progress.sub(0.85, 1.0), texture=tex)
+        progress(1.0)
+        return (_uint8_to_tensor(mo), _uint8_to_tensor(ov), _uint8_to_tensor(body_mo))
+
+    @staticmethod
+    def _unified(head, fx_head, bverts, bfocal, hmask, body_topo, ho, bo, tex, frames, W, H, progress):
+        head_topo = _topology(tex is not None)
+        ids = head_topo.select_triangle_ids(ho)
+        g = body.head_into_body_camera(head, fx_head, bverts, bfocal, hmask)
+        utopo = body.unified_topology(body_topo, head_topo, ids)
+        verts = np.concatenate([bverts, g], axis=1)
+        uo = mfm_render.RenderOptions.from_dict({**dataclasses.asdict(ho), "head_cut": "head_and_neck", "two_sided": True})
+        utex = None
+        if tex is not None:
+            vm = len(body_topo.template)
+            skin = np.median(np.asarray(tex["vcol"], np.float32), axis=0)
+            utex = {"uv": tex["uv"], "vcol": np.concatenate([np.tile(skin, (vm, 1)), tex["vcol"]]), "id": tex["id"] + "_u"}
+        progress(0.5)
+        mo, ov = _render_mesh(utopo, verts, bfocal, W, H, uo, frames, utex)
+        progress(0.85)
+        body_mo, _ = _render_mesh(body_topo, bverts, bfocal, W, H, bo, None)
+        progress(1.0)
+        return (_uint8_to_tensor(mo), _uint8_to_tensor(ov if ov is not None else mo), _uint8_to_tensor(body_mo))
+
+
+def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps: int, temp_steps: int,
+                fast_landmarks: bool, expression_freedom: float, temporal_smoothing: float,
+                keep_models_loaded: bool, progress: _Progress | None) -> list[Path]:
+    """Multi-person track + fit, cached by content and settings. Returns person npz paths, left to right."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    h = _hash_frames(frames_work)
+    h.update(f"multi_v1_{fps:.3f}_{max_people}_{cal_steps}_{temp_steps}_{fast_landmarks}_"
+             f"{expression_freedom:.3f}_{temporal_smoothing:.3f}".encode())
+    work_dir = CACHE_DIR / f"multi_{h.hexdigest()}"
+    done = work_dir / "people.json"
+    if not done.exists():
+        work_dir.mkdir(parents=True, exist_ok=True)
+        in_npy = work_dir / "frames.npy"
+        np.save(in_npy, frames_work)
+        try:
+            _WORKER.run(["extract_multi", "--frames_npy", str(in_npy), "--out_dir", str(work_dir), "--fps", str(fps),
+                         "--max_people", str(max_people), "--cal_steps", str(cal_steps), "--temp_steps", str(temp_steps),
+                         *(["--fast_landmarks"] if fast_landmarks else []),
+                         "--expr_freedom", str(expression_freedom), "--smoothing", str(temporal_smoothing)],
+                        keep_models_loaded=keep_models_loaded, progress=progress)
+        finally:
+            in_npy.unlink(missing_ok=True)
+    return [work_dir / p["npz"] for p in json.loads(done.read_text())]
+
+
+class MFM_GNMExtractMultiPerson:
+    """Several people in one video: one color-coded mesh per person (blue, red, green, gold, left to right)."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "extract"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PEOPLE", "INT")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "people", "people_count")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE", {"tooltip": "Video frames with up to max_people visible faces."}),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.001}),
+                "max_people": ("INT", {"default": 2, "min": 1, "max": 4, "tooltip": "People are found in the FIRST frame and numbered left to right: person 1 = blue = <Picture 1> / <Subject 1>, person 2 = red = <Picture 2> / <Subject 2> (the multi-person training convention)."}),
+                "cal_steps": ("INT", {"default": 150, "min": 50, "max": 1000, "step": 50}),
+                "temp_steps": ("INT", {"default": 200, "min": 50, "max": 1200, "step": 50}),
+                "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64}),
+                "fast_landmarks": ("BOOLEAN", {"default": True}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False}),
+            },
+            "optional": {
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Which mesh parts to draw (color_mode is replaced by the per-person colors)."}),
+                "expression_freedom": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 100.0, "step": 0.5}),
+                "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1}),
+            },
+        }
+
+    def extract(self, images, fps, max_people, cal_steps, temp_steps, max_width, fast_landmarks,
+                keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0):
+        progress = _Progress()
+        frames_u8 = _tensor_to_uint8(images)
+        T, H, W = frames_u8.shape[:3]
+        W_s, H_s = _work_size(W, H, max_width)
+        frames_work = _resize_frames(frames_u8, W_s, H_s)
+        del frames_u8
+        paths = _fit_people(frames_work, fps, max_people, cal_steps, temp_steps, fast_landmarks,
+                            float(expression_freedom), float(temporal_smoothing), True, progress.sub(0.0, 0.85))
+        verts = [_pose_vertices(str(p), "original", 0.8, 42, 1.0, "", True, None) for p in paths]
+        if not keep_models_loaded:
+            _WORKER.stop()
+        d = np.load(paths[0])
+        fx = float(d["intrinsics"][0, 0])
+        opts = _opts(render_options)
+        topo1 = _topology()
+        topo = mfm_render.repeat_topology(topo1, len(paths))
+        vcol = np.concatenate([mfm_render.person_vertex_colors(topo1, k) for k in range(len(paths))])
+        mm = _comfy_mm()
+        dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        r = mfm_render.GNMRenderer(topo, opts, dev, vertex_colors=vcol)
+        allv = torch.from_numpy(np.concatenate(verts, axis=1))
+        mo, ov = r.render(allv, fx, W_s, H_s, torch.from_numpy(frames_work))
+        progress(1.0)
+        people = {"npz_paths": [str(p) for p in paths], "colors": [mfm_render.PERSON_PALETTES[k % 4]["name"] for k in range(len(paths))]}
+        return (_uint8_to_tensor(mo), _uint8_to_tensor(ov), people, len(paths))
+
+
+class MFM_KeyFrames:
+    """A few key frames of a video (where it changes most, spread over time) for a VLM, as single images."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "select"
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("key_frames", "indices")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "count": ("INT", {"default": 3, "min": 1, "max": 32, "tooltip": "How many frames, evenly spread: 3 = first, middle, last."}),
+                "method": (["uniform", "motion"], {"default": "uniform", "tooltip": "motion: frames where the picture changes most, one per time segment. uniform: evenly spaced."}),
+                "max_side": ("INT", {"default": 448, "min": 64, "max": 2048, "step": 32, "tooltip": "Longest side of the returned frames."}),
+            }
+        }
+
+    def select(self, images, count, method, max_side):
+        T = images.shape[0]
+        k = min(count, T)
+        if k <= 2 or method == "uniform":
+            idx = sorted({round(i * (T - 1) / max(1, k - 1)) for i in range(k)})
+        else:
+            small = torch.nn.functional.interpolate(images.movedim(-1, 1)[:, :3].float(), size=(36, 64), mode="area")
+            diff = torch.zeros(T)
+            diff[1:] = (small[1:] - small[:-1]).abs().mean(dim=(1, 2, 3))
+            cum = torch.cumsum(diff, 0)
+            idx = [0, T - 1]
+            edges = torch.linspace(1, T - 2, k - 1)
+            for a, b in zip(edges[:-1], edges[1:]):
+                a, b = int(a), max(int(a) + 1, int(b))
+                # the frame at the middle of the change inside this segment (peaks of motion are blurry)
+                seg = cum[a:b]
+                target = (seg[0] + seg[-1]) / 2
+                idx.append(a + int(torch.argmin((seg - target).abs())))
+            idx = sorted(set(idx))
+        frames = images[idx][..., :3]
+        H, W = frames.shape[1:3]
+        sc = min(1.0, max_side / max(H, W))
+        if sc < 1.0:
+            frames = torch.nn.functional.interpolate(frames.movedim(-1, 1), size=(max(1, round(H * sc)), max(1, round(W * sc))),
+                                                     mode="area").movedim(1, -1)
+        return (frames, ",".join(str(i) for i in idx))
+
+
+class MFM_ReferencePictures:
+    """One or two reference pictures -> one batch (letterboxed to a common size) for a VLM, plus the count."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "combine"
+    RETURN_TYPES = ("IMAGE", "INT", "IMAGE")
+    RETURN_NAMES = ("pictures", "count", "pictures_and_key_frames")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"picture_1": ("IMAGE", {"tooltip": "<Picture 1> = the LEFT person in the guide video (blue mesh)."})},
+            "optional": {"picture_2": ("IMAGE", {"tooltip": "<Picture 2> = the RIGHT person (red mesh). Leave empty for one person."}),
+                         "key_frames": ("IMAGE", {"tooltip": "Optional key frames (MFM Key Frames) appended after the pictures in pictures_and_key_frames."})},
+        }
+
+    @staticmethod
+    def _letterbox(pics):
+        H = max(p.shape[1] for p in pics)
+        W = max(p.shape[2] for p in pics)
+        out = []
+        for p in pics:
+            h, w = p.shape[1], p.shape[2]
+            canvas = torch.full((1, H, W, 3), 0.5, dtype=torch.float32)
+            y, x = (H - h) // 2, (W - w) // 2
+            canvas[:, y:y + h, x:x + w] = p[..., :3].float()
+            out.append(canvas)
+        return torch.cat(out, 0)
+
+    def combine(self, picture_1, picture_2=None, key_frames=None):
+        pics = [picture_1[:1]] + ([picture_2[:1]] if picture_2 is not None else [])
+        both = pics + ([key_frames[i:i + 1] for i in range(key_frames.shape[0])] if key_frames is not None else [])
+        return (self._letterbox(pics), len(pics), self._letterbox(both))
+
+
+NODE_CLASS_MAPPINGS = {
+    "MFM_GNMExtractVideo": MFM_GNMExtractVideo,
+    "MFM_GNMIdentitySwap": MFM_GNMIdentitySwap,
+    "MFM_GNMLandmarks2D": MFM_GNMLandmarks2D,
+    "MFM_GNMMeshOptions": MFM_GNMMeshOptions,
+    "MFM_GNMRetargetToImage": MFM_GNMRetargetToImage,
+    "MFM_H3FaceMotionPrompt": MFM_H3FaceMotionPrompt,
+    "MFM_HeadCutoutOverlay": MFM_HeadCutoutOverlay,
+    "MFM_GNMBakeTexture": MFM_GNMBakeTexture,
+    "MFM_BodyHeadMerge": MFM_BodyHeadMerge,
+    "MFM_GNMExtractMultiPerson": MFM_GNMExtractMultiPerson,
+    "MFM_ReferencePictures": MFM_ReferencePictures,
+    "MFM_KeyFrames": MFM_KeyFrames,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "MFM_GNMExtractVideo": "MFM GNM v4 Extract (Video → Mesh + Params)",
+    "MFM_GNMIdentitySwap": "MFM GNM v4 Identity Swap / Re-Render",
+    "MFM_GNMLandmarks2D": "MFM GNM v4 Wireframe Landmarks 2D",
+    "MFM_GNMMeshOptions": "MFM GNM v4 Mesh Options",
+    "MFM_GNMRetargetToImage": "MFM GNM v4 Retarget Motion to Image (FFP guide)",
+    "MFM_H3FaceMotionPrompt": "MFM H3 FaceMotion Prompt Builder",
+    "MFM_HeadCutoutOverlay": "MFM Head Cutout + Mesh Overlay (head swap guide)",
+    "MFM_GNMBakeTexture": "MFM GNM v4 Bake Face Texture (textured mesh)",
+    "MFM_BodyHeadMerge": "MFM Body (SAM 3D Body / MHR) + GNM Head",
+    "MFM_GNMExtractMultiPerson": "MFM GNM v4 Extract Multi-Person (color-coded meshes)",
+    "MFM_ReferencePictures": "MFM Reference Pictures (1-2, for the VLM)",
+    "MFM_KeyFrames": "MFM Key Frames (for the VLM)",
+}

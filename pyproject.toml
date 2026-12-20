@@ -1,0 +1,20 @@
+[project]
+name = "comfyui-mfm"
+version = "0.5.0"
+description = "Modular Face Motion: Google GNM v4 3D head meshes from video in ComfyUI. Extract, retarget to a picture, identity swap, texture bake, head-over-video guides, multi-person, and MHR body + GNM head."
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+# ComfyUI-side dependencies only. The GNM fitter runs in its own venv: see requirements-gnm.txt and the README.
+dependencies = ["numpy", "opencv-python"]
+classifiers = ["Operating System :: OS Independent"]
+
+[project.urls]
+Repository = "https://github.com/alisson-anjos/ComfyUI-MFM"
+"Bug Tracker" = "https://github.com/alisson-anjos/ComfyUI-MFM/issues"
+
+[tool.comfy]
+PublisherId = "alisson-anjos"
+DisplayName = "ComfyUI-MFM (Modular Face Motion)"
+Icon = ""
+includes = ["example_workflows"]

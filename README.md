@@ -1,0 +1,167 @@
+# ComfyUI-MFM (Modular Face Motion)
+
+ComfyUI nodes that turn a video into a tracked **3D head mesh** with **Google GNM v4**, and use it in many ways:
+- render it on black or over the video;
+- transfer its motion to a picture;
+- swap the head shape;
+- bake a face photo onto it;
+- draw it over the heads of the original video;
+- track several people at once;
+- merge it with a full **MHR body** from ComfyUI's native SAM 3D Body.
+
+The meshes work as guides for any video model or ControlNet-style workflow. Nothing here depends on a specific video model.
+
+## Example workflows
+
+Every workflow below is in [`example_workflows/`](example_workflows). Drag one into ComfyUI, or open it from the templates browser under *ComfyUI-MFM*. Each one uses only core ComfyUI nodes plus MFM nodes. Pick your own video or image in the *Load* nodes; short clips run fastest.
+
+| Workflow | What it shows |
+|---|---|
+| `01_extract_face_mesh` | Video → 3D head mesh (`mesh_only`, `mesh_overlay`) with Mesh Options |
+| `02_identity_swap_rerender` | Same motion, another head shape (`clean_prior` / donor) |
+| `03_retarget_motion_to_image` | A video's face motion applied to a picture (output at the picture's size) |
+| `04_bake_face_texture` | A face photo baked into the UV map, then used as the mesh texture |
+| `05_head_mesh_over_video` | The mesh drawn over the head(s) of the original video |
+| `06_multi_person_extract` | Several people, one color per person |
+| `07_body_and_head_merge` | SAM 3D Body (MHR) body + GNM head as one mesh |
+| `08_wireframe_landmarks` | Google's 729-point face wireframe |
+| `09_vlm_pictures_and_key_frames` | Reference pictures + a few key frames batched for a VLM |
+
+## Install
+
+1. **The nodes.** Clone this folder into `ComfyUI/custom_nodes/` and install `requirements.txt` into ComfyUI's Python (only `numpy` and `opencv-python`; PyTorch comes with ComfyUI).
+2. **The GNM worker venv.** The fitter uses JAX, so it runs in its own venv to keep it away from ComfyUI's PyTorch:
+   ```bash
+   python3.12 -m venv ~/.venvs/gnm_v4
+   ~/.venvs/gnm_v4/bin/pip install -r requirements-gnm.txt
+   ```
+   The nodes find `~/.venvs/gnm_v4` on their own (`Scripts\python.exe` on Windows). To use another interpreter, set `MFM_GNM_PYTHON=/path/to/python`.
+3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache). Workflow 07 also needs ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
+
+Restart ComfyUI after installing or updating.
+
+## Nodes
+
+All nodes are in the **MFM / FaceMotion** category.
+
+### MFM GNM v4 Extract (`MFM_GNMExtractVideo`)
+Tracks the face in a video `IMAGE` batch, fits the GNM v4 head and renders it.
+- Outputs: `mesh_only` (black background), `mesh_overlay` (over the video) and `mfm_params` (the fit, used by the other nodes).
+- `max_width` sets the working size.
+- `expression_freedom` divides the expression prior: 10 follows big grimaces.
+- `temporal_smoothing` below 1 keeps fast moves.
+- Both default to 1, which is the official fit.
+
+### MFM GNM v4 Mesh Options (`MFM_GNMMeshOptions`)
+Chooses what every render shows. Without it you get the default silky-blue look.
+- Head cut: `head`, `head_and_neck`, `face_only` or `jaw`.
+- Toggles: eyes, eye shells, mouth interior, ears, cast shadows.
+- `color_mode`: `silky_blue`, `regions`, `normals` or `flat_gray`.
+- Supersampling, and the `gpu` or legacy `mitsuba_cpu` renderer.
+- Optional `texture` input, from Bake Face Texture.
+
+### MFM GNM v4 Identity Swap / Re-Render (`MFM_GNMIdentitySwap`)
+Re-renders the extracted motion without fitting again.
+- `identity_mode`: `clean_prior` (a neutral random head, `N(0, prior_std)`; change `prior_seed` for another head), `donor` (`donor_params` from another fit) or `original`.
+- `expression_scale` multiplies the expressions.
+
+### MFM GNM v4 Retarget Motion to Image (`MFM_GNMRetargetToImage`)
+Fits the head in a reference image and drives it with the motion of a video (`driving_params` from Extract).
+- The output has the reference image's size. With the defaults, frame 0 is exactly the reference: pose, place, size and expression.
+- `head_motion`:
+  - `relative` (default) applies the guide's rotation since its first frame, starting from the reference pose;
+  - `absolute` uses the guide's head orientation as is;
+  - `off` keeps the head still.
+- On-screen movement and zoom follow the guide face's 2D landmarks, measured in face sizes. `translation_scale = 0` keeps the head in place.
+- `expression`:
+  - `blend` (default) goes from the reference expression to the guide's, over `blend_frames`;
+  - `absolute` uses the guide's expressions as they are;
+  - `relative` adds the guide's changes to the reference;
+  - `reference` keeps the reference expression frozen.
+- `eyes` (gaze) has the same options.
+- `identity_mode`: `original` (the reference), `clean_prior` or `driving`.
+
+### MFM GNM v4 Bake Face Texture (`MFM_GNMBakeTexture`)
+Fits the head in a photo and bakes the face into the GNM v4 UV map.
+- Visible triangles are warped from the photo and weighted by how much they face the camera. The hidden side is mirrored, and any gap left gets the median skin tone.
+- Outputs:
+  - `texture`: plug it into Mesh Options to render this face instead of the blue mesh;
+  - `uv_map`;
+  - `preview`;
+  - `reference_params`: usable as `donor_params`.
+
+### MFM Head Cutout + Mesh Overlay (`MFM_HeadCutoutOverlay`)
+Draws the mesh over the head(s) of the original video. It handles several people, with one mask per head.
+- `fill = none`: nothing is erased, and only the mesh covers the head.
+- `gray`, `black`, `blur` or `background`: the head and hair area is erased first, then the mesh is drawn.
+  - The erased area is set by `head_margin`, `hair_extent` and `below_chin`.
+  - `background` builds a clean plate, which only works with static cameras.
+- `mesh_edge_blur`: soft mesh edge, faded inside the outline so there is no dark halo.
+- `feather`: soft edge of the erased area.
+- `temporal_smooth`: steadies the mask over time.
+- `extra_mask` (e.g. from SAM): adds hats or long hair to the erased area.
+- `overlay_mesh` (optional): draw another mesh instead, e.g. Body + Head's `mesh_only`. The body outline is then erased too (`body_margin`).
+- Outputs: `guide` and `head_mask`.
+
+### MFM GNM v4 Extract Multi-Person (`MFM_GNMExtractMultiPerson`)
+For several people in one video.
+- It finds up to `max_people` faces in the **first frame** and numbers them left to right.
+- It tracks them jointly: each person's search region masks the others, so identities do not swap.
+- Each person is fitted separately, and all of them are drawn in one scene: person 1 blue, 2 red, 3 green, 4 gold.
+- Outputs: `mesh_only`, `mesh_overlay`, `people` and `people_count`.
+
+### MFM Body (SAM 3D Body / MHR) + GNM Head (`MFM_BodyHeadMerge`)
+A full-body mesh. It takes `mhr_pose_data` from ComfyUI's native *SAM 3D Body* prediction and `mfm_params` from Extract, both run on the same video.
+- `unified_3d` (default): the GNM head moves into the body's camera space and both are rendered as one mesh. There is one depth buffer, so a hand in front of the face is drawn correctly.
+- `overlay_2d`: the head is drawn over the body render instead.
+- `neck_from = mhr` cuts the GNM head at the jaw and uses the MHR neck, which gives the cleanest seam. Lower `neck_cut` keeps less of the MHR neck.
+- `person_index` picks which SAM 3D Body detection is the person.
+- Outputs: `mesh_only`, `mesh_overlay` and `body_only`.
+
+### MFM GNM v4 Wireframe Landmarks 2D (`MFM_GNMLandmarks2D`)
+Renders Google's official 729-point / 637-edge wireframe from the fit.
+- Styles: `wireframe_confidence_turbo`, `google_wireframe_green`, `wireframe_black_bg`.
+- Leave `images` empty for a black background.
+
+### MFM Key Frames (`MFM_KeyFrames`)
+Picks a few frames of a video for a VLM.
+- `uniform` spreads them evenly: `count = 3` gives the first, middle and last frame.
+- `motion` picks where the picture changes most.
+
+### MFM Reference Pictures (`MFM_ReferencePictures`)
+Batches 1–2 pictures, and optionally the key frames, into equal-size images, letterboxed on gray. A VLM node then sees each one as a separate image. `count` is the number of pictures; it can drive `max_people`.
+
+### MFM H3 FaceMotion Prompt Builder (`MFM_H3FaceMotionPrompt`)
+Formats prompts in the caption layout of the MiniMax-H3 FaceMotion LoRAs: the `face_motion:` trigger, `<Subject 1>`, `<Picture 1>`, `[Shot 1]` and `<d>[Language] ...</d>`. It is only useful with those LoRAs.
+
+## How it runs
+
+**GNM worker** (`gnm_worker.py`) runs in its own venv. It stays loaded between runs when `keep_models_loaded` is on.
+- Tracking: GLR v4 landmarks on several LiteRT instances in parallel threads.
+- Identity warm start: GMR v4.
+- Pose initialisation: threaded PnP.
+- Fitting: the whole clip is fitted at once on the GPU with JAX. Each stage runs inside one compiled loop.
+
+**Renderer** (`mfm_render.py`) is a pure-PyTorch rasterizer on ComfyUI's GPU.
+- It reproduces the original Mitsuba look within about 48 dB PSNR.
+- It takes about 11 ms per frame at 768×432 on an RTX 5090.
+- It falls back to the CPU only when the GPU has no room.
+
+**GPU first.** If JAX silently starts on the CPU, the worker restarts, up to 3 times. If the fitter runs out of VRAM, it retries on the CPU. Set `MFM_ALLOW_CPU=1` to accept a CPU-only JAX.
+
+**Caching.** Fits are cached by frame content and settings, so re-running with only render changes is instant.
+
+### Speed (RTX 5090 + 16 CPU threads, 768×432, temp_steps 400)
+
+| Clip | Cold worker | Warm worker |
+|---|---|---|
+| 361 frames | ~34 s + ~4 s render | ~17 s + ~4 s render |
+
+## Licenses
+
+- GNM v4 (`google-gnm`) and its weights come under Google's terms.
+- MHR is Apache-2.0.
+- This repository's code is Apache-2.0 (see LICENSE). No model weights are included.
+- The SAM 3D Body weights have their own license.
+
+Check those licenses before any commercial use of the outputs.

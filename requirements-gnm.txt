@@ -1,0 +1,7 @@
+# GNM worker venv (separate from ComfyUI, so JAX never clashes with PyTorch). See README "Install".
+google-gnm[predict-all]
+jax[cuda12]
+opencv-python
+numpy
+# optional: only for the legacy mitsuba_cpu renderer
+# mitsuba

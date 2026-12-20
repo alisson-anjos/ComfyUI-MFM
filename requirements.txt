@@ -1,0 +1,3 @@
+# ComfyUI side (the nodes and the PyTorch renderer). PyTorch comes with ComfyUI.
+numpy
+opencv-python
