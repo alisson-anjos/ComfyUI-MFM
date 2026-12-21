@@ -26,6 +26,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
 | `07_body_and_head_merge` | SAM 3D Body (MHR) body + GNM head as one mesh |
 | `08_wireframe_landmarks` | Google's 729-point face wireframe |
 | `09_vlm_pictures_and_key_frames` | Reference pictures + a few key frames batched for a VLM |
+| `10_vlm_auto_refine` | A VLM (Molmo-3 from [SuperSAM](https://github.com/alisson-anjos/SuperSAM)) fixes the mesh with the Face Editor's controls, then the editor shows its keys |
 
 ## Install
 
@@ -105,6 +106,20 @@ Draws the mesh over the head(s) of the original video. It handles several people
 - `overlay_mesh` (optional): draw another mesh instead, e.g. Body + Head's `mesh_only`. The body outline is then erased too (`body_margin`).
 - Outputs: `guide` and `head_mask`.
 
+### MFM Mesh Picker (`MFM_MeshPicker`, Super SAM, two people)
+
+The multi-person extractor with manual picking, in one node, with a panel built like the BFS Video Segment Picker. Needs [SuperSAM](https://github.com/alisson-anjos/SuperSAM) (connect `Super SAM Unified Loader`). Up to two people: person 1 = **blue** mesh = `<Picture 1>`, person 2 = **red** = `<Picture 2>`.
+
+1. Press **▶ Load frames** (runs only this node). The strip of frames and the whole-video scrubber fill in.
+2. Choose person 1 or 2 at the top, click a frame, then click that person. Super SAM outlines what it finds (`prompt`, default `person`): hover one to see it, click to pick it (click again to unpick). **📍 Points** makes an object from keep / exclude points (SAM 3.1) for anyone it missed.
+3. Press **↔ Track people**. Each pick is tracked with SAM 3.1's memory tracker forward and backward until halfway to that person's next pick, so people may enter and leave at any time.
+   - The strip marks each frame for the active person: ✓ picked, ↔ tracked, ⚠ lost.
+   - The scrubber shows the tracked people and red stretches where a person was lost. Click a stretch, or **＋ open this frame**, to pick the person there.
+   - With **auto** on (off by default), a changed pick tracks again by itself.
+4. Run the workflow for the meshes; the scrubber then shows them over the video. No mesh where a person's mask is empty (`when_lost = hide`).
+
+Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode = per_person` (default) draws person 1 blue and person 2 red; any other mode (`silky_blue`, `regions`, `normals`, `flat_gray`, `gnm_studio`) draws both people in that look and overrides the Mesh Options `color_mode`. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
+
 ### MFM GNM v4 Extract Multi-Person (`MFM_GNMExtractMultiPerson`)
 For one or several people in one video.
 - It finds up to `max_people` faces in the first frame that has a face and numbers them left to right.
@@ -115,6 +130,65 @@ For one or several people in one video.
 - **`person_1_mask` / `person_2_mask` (optional):** where each person is on each frame. They decide whose face gets which mesh (person k = mask k = `<Picture k>`), follow people through exits and cuts, and hide the mesh where a mask is empty. With masks, the number of people is the number of masks. A good source is *Super SAM Segment (Advanced)* with that person's picture as `reference_image`, steadied by *Super SAM Video Track*; any per-frame MASK works.
 - Each person is fitted separately, and all of them are drawn in one scene in the Mesh Options color_mode (gnm_studio is the Face Motion v2 look).
 - Outputs: `mesh_only`, `mesh_overlay`, `people` (with the per-frame presence) and `people_count`.
+
+`identity_mode = clean_prior` gives every person a random synthetic head (`prior_seed`, `prior_std`; person k uses `prior_seed + k - 1`) with the same motion. The generated faces then follow the reference pictures instead of the nose and face shape of the people in the video.
+
+### MFM GNM v4 Face Editor (`MFM_GNMFaceEditor`)
+
+Edit a fitted clip by hand, frame by frame, with every parameter GNM has. The fitter only follows the landmarks it detects. It never sees the tongue, for example, so a tongue sticking out stays inside the mouth. Connect `mfm_params` (and the original `images`) and press **▶ Load** on the node. Load runs only this node (and the fit feeding it), so the editor opens inside the node without rendering the clip. **⤢ Full** opens the same editor full screen (Esc to go back), and **↻ Reload** picks up a new video, fit or options.
+
+The editor is a 3D view. The mesh is drawn over the video through the fit's own camera. Keyboard shortcuts work while the pointer is over the panel.
+
+**Moving around**
+- Right-drag or Alt+drag orbits around the head. **Side**, **Top** and **Camera** (F) jump to a view.
+- The wheel zooms and the middle button pans.
+- **x-ray** shows the teeth, the tongue and the eyeballs through a glass skin.
+
+**Preview**
+- GNM itself (the same function, in numpy) evaluates every change in the ComfyUI process. What you see is the mesh you get, apart from the GPU worker's own sub-millimetre rounding.
+
+**Keys and the timeline**
+- An edit on a frame creates a **key** there. A key eases in and out around its frame (`ease in`, `hold`, `ease out`, `strength`), and the edits of all keys add up. The timeline shows where the keys act.
+- **M** marks the current frame as wrong (red on the timeline): the VLM agent's `marked` mode fixes those frames.
+
+**Points (drag them)**
+- The points are: mouth corners, lips, tongue tip, top and edges, lower teeth, chin and jaw, brows, eyelids, cheeks, nose tip and the **pupils**.
+- In the camera view a point moves on screen. Orbit first to move it in depth.
+- A point finds the smallest change of GNM's 383 expression parameters that takes it to the cursor. Points of related regions (mouth, jaw and tongue; brows and eyes) may follow, and the rest stay in place. A tongue tip pulled below the lip comes out of the mouth.
+- A pupil turns both eyes, the gaze; with Shift it turns one eye.
+
+**Left panel**
+- **Controls**: named sliders by group:
+  - Mouth: jaw_open, smile, frown, pucker, funnel, mouth_left, mouth_stretch, upper_lip_up, lower_lip_down, lips_press.
+  - Jaw: jaw_side, jaw_forward.
+  - Tongue: out, side, up, wide, curl.
+  - Cheeks and nose: cheek_puff, cheek_raise, nose_wrinkle.
+  - Eyes: blink, squint, eye_wide, pupil_size.
+  - Brows: brow_up, brow_down, brow_inner_up, brow_up_L/R.
+- **All 383**: every expression parameter of GNM, by region: each eye region, the lower face, the tongue and the pupils.
+- **Shape**: GNM's 253 identity parameters for the whole clip. They are added to whichever identity `identity_mode` renders.
+- A filter box searches every list. Double-click a slider to reset it.
+
+**Right panel**
+- GNM's skeleton per key:
+  - **Gaze**: both eyes, or each eye.
+  - **Head joint** and **Neck joint**: yaw, pitch and roll.
+  - **Root**: translation in cm.
+- **Camera offset**: move, scale and turn the whole head on screen after GNM, to put back a mesh that left the head.
+
+**Output**
+- The edits are saved in the node's `edits` field. Run the workflow again to get `mesh_only`, `mesh_overlay` and an edited `mfm_params`: expressions, joint rotations, root translation and `identity_edit`. The output mesh comes from the GNM worker.
+- `identity_mode = clean_prior` draws a random synthetic head with the same motion, as in Identity Swap.
+- When the `edits` input comes from the agent, **Follow agent** shows its keys and its current frame live while it runs.
+
+### MFM Face Tools (`MFM_FaceTools`) and MFM VLM Agent (`MFM_VLMAgent`)
+
+A vision-language model fixes the mesh by itself, with the Face Editor's controls as tools. It never writes coordinates: it looks at the video beside the mesh, calls a tool (`set` controls, `align`, `look`, `delete`, `next`), looks again, and so on. Every change is a Face Editor key that you can review and correct (example workflow `10_vlm_auto_refine`).
+
+- **Model**: Molmo-3 by default, from **SuperSAM Load Molmo-3 (VLM only)** in the [SuperSAM nodes](https://github.com/alisson-anjos/SuperSAM), with the checkpoint [`unified/supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors) in `models/checkpoints`. It watches the clip as a video to find the wrong spans, and it points: `align` finds the nose, chin, mouth corners or tongue in the video and pulls the mesh there (head pose first, then expression). Any VLM from **Load CLIP** (Qwen3.5...) also works in the `clip` input: it judges contact sheets and moves the sliders, without `align`.
+- **Face Tools** sets what the agent may change: `controls` (all, or a list such as `tongue_out, jaw_open`), `allow_head_pose`, the starting `edits` and `marked_frames`.
+- **Agent** `mode`: `auto` finds the wrong spans (cheap checks for a mesh away from the detected face, jumps, low fit confidence and open mouths, plus the model's own look) and fixes them; `marked` fixes only the marked frames; `scan` only finds and marks them. `prompt_template` (fields `{task} {span_start} {span_end} {frames} {frame} {state} {problems} {tools} {history}`), `task`, `max_steps`, `steps_per_span`, `max_spans`, `max_new_tokens` and the sampling settings are on the node.
+- The node shows live what the model sees, its reply as it types and each action, with **Pause**, **Resume** and **Stop**. The `edits` output goes to the Face Editor's `edits` input.
 
 ### MFM Body (SAM 3D Body / MHR) + GNM Head (`MFM_BodyHeadMerge`)
 A full-body mesh. It takes `mhr_pose_data` from ComfyUI's native *SAM 3D Body* prediction and `mfm_params` from Extract, both run on the same video.

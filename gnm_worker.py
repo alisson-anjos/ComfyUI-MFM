@@ -496,6 +496,69 @@ def _render_identity(identity, mode: str, std: float, seed: int, donor_npz: str 
     return identity
 
 
+def _group_mask(g, names) -> np.ndarray:
+    gn = list(g.vertex_group_names)
+    m = np.zeros(np.asarray(g.vertex_groups[0]).shape[0], dtype=bool)
+    for n in names:
+        if n in gn:
+            m |= np.asarray(g.vertex_groups[gn.index(n)]) > 0
+    return m
+
+
+def _size_match(g, identity, render_id):
+    """Per-axis scale S, centre c and shift d that give `render_id`'s face the size and place of `identity`'s
+    face (rest pose), so a clean prior changes the face details but still covers the same face."""
+    zero = (np.zeros(g.expression_dim, np.float32), np.zeros((g.num_joints, 3), np.float32), np.zeros(3, np.float32))
+    n_o = np.asarray(g(np.asarray(identity, np.float32), *zero), dtype=np.float64)
+    n_p = np.asarray(g(np.asarray(render_id, np.float32), *zero), dtype=np.float64)
+    face = _group_mask(g, ("hockey_mask",))
+    if not face.any():
+        face = np.ones(n_o.shape[0], dtype=bool)
+    lo_o, hi_o = n_o[face].min(0), n_o[face].max(0)
+    lo_p, hi_p = n_p[face].min(0), n_p[face].max(0)
+    S = (hi_o - lo_o) / np.maximum(hi_p - lo_p, 1e-6)
+    c = (lo_p + hi_p) / 2
+    d = (lo_o + hi_o) / 2 - c
+    return S, c, d, n_p
+
+
+def _render_vertices(identity, mode, std, seed, donor_npz, expression, rotations, translation, extrinsics,
+                     identity_edit=None):
+    """Posed camera-space vertices with the render identity. A clean prior keeps the fitted face's size and
+    place in every frame (per axis, in the head's frame): only the shape inside changes, so it never uncovers
+    the face. `identity_edit` (MFM Face Editor's shape edit) is added to the rendered identity."""
+    render_id = _render_identity(identity, mode, std, seed, donor_npz)
+    if identity_edit is not None:
+        render_id = (render_id + identity_edit).astype(np.float32)
+        if mode not in ("clean_prior", "prior_swapped_mesh"):
+            identity = render_id
+    verts = _posed_vertices_cam(render_id, expression, rotations, translation, extrinsics)
+    if mode not in ("clean_prior", "prior_swapped_mesh"):
+        return verts
+    fitted = _posed_vertices_cam(identity, expression, rotations, translation, extrinsics)
+    g = _get_models(False)["gnm_np"]
+    _, _, _, n_p = _size_match(g, identity, render_id)
+    face = _group_mask(g, ("hockey_mask",))
+    rigid = _group_mask(g, _SKULL_GROUPS)
+    if not face.any():
+        face = np.ones(n_p.shape[0], dtype=bool)
+    if not rigid.any():
+        rigid = np.ones(n_p.shape[0], dtype=bool)
+    out = np.empty_like(verts)
+    for t in range(verts.shape[0]):
+        p = verts[t].astype(np.float64)
+        r, ca, cb = _kabsch(n_p[rigid], p[rigid])  # rest pose -> this frame: the head's axes
+        lp = (p - cb) @ r + ca
+        lo = (fitted[t, face].astype(np.float64) - cb) @ r + ca
+        lo_p, hi_p = lp[face].min(0), lp[face].max(0)
+        lo_o, hi_o = lo.min(0), lo.max(0)
+        S = (hi_o - lo_o) / np.maximum(hi_p - lo_p, 1e-6)
+        c = (lo_p + hi_p) / 2
+        d = (lo_o + hi_o) / 2 - c
+        out[t] = p + (((lp - c) * (S - 1.0) + d) @ r.T)
+    return out.astype(np.float32)
+
+
 def _mitsuba_render(verts_cam: np.ndarray, K: np.ndarray, W: int, H: int, bg: np.ndarray | None):
     """Legacy CPU path (exact original look). Returns (mesh_only, overlay) uint8."""
     from mitsuba_legacy import SilkyHeadRenderer
@@ -1063,8 +1126,8 @@ def cmd_extract(args):
                         progress_span=(0.40, 0.90))
     t = time.time()
     _progress(0.90, "vertices")
-    render_id = _render_identity(out["identity"], args.render_mode, args.prior_std, args.prior_seed)
-    verts = _posed_vertices_cam(render_id, out["expression_pca"], out["rotations"], out["translation"], out["extrinsics"])
+    verts = _render_vertices(out["identity"], args.render_mode, args.prior_std, args.prior_seed, "",
+                             out["expression_pca"], out["rotations"], out["translation"], out["extrinsics"])
     np.save(args.out_verts, verts)
     times["verts"] = time.time() - t
 
@@ -1087,9 +1150,13 @@ def cmd_rerender(args):
     K = data["intrinsics"].astype(np.float32)
     W, H = int(data["size"][0]), int(data["size"][1])
 
+    if getattr(args, "expr_delta_npy", ""):  # edits from MFM Face Editor: (T, E) added to the expressions
+        delta = np.load(args.expr_delta_npy).astype(np.float32)
+        expr = expr + delta[: expr.shape[0]]
+    id_edit = data["identity_edit"].astype(np.float32) if "identity_edit" in data.files else None
     _progress(0.05, "vertices")
-    identity = _render_identity(identity, args.identity_mode, args.prior_std, args.prior_seed, args.donor_npz)
-    verts = _posed_vertices_cam(identity, expr, rots, trans, E)
+    verts = _render_vertices(identity, args.identity_mode, args.prior_std, args.prior_seed, args.donor_npz,
+                             expr, rots, trans, E, identity_edit=id_edit)
     np.save(args.out_verts, verts)
     _progress(1.0, "done")
     print(f"[MFM] Posed {verts.shape[0]} frames ({args.identity_mode}, expr_scale={args.expression_scale})", flush=True)
@@ -1168,7 +1235,12 @@ def cmd_retarget(args):
     if args.identity_mode == "driving":
         identity = drv["identity"].astype(np.float32)
     _progress(0.2, "posing")
-    verts = _posed_vertices_cam(identity, expr, rots, np.repeat(t_r[None], T, axis=0), ref["extrinsics"])
+    if args.identity_mode == "driving":
+        verts = _posed_vertices_cam(identity, expr, rots, np.repeat(t_r[None], T, axis=0), ref["extrinsics"])
+    else:
+        verts = _render_vertices(ref["identity"].astype(np.float32), args.identity_mode, args.prior_std,
+                                 args.prior_seed, args.donor_npz, expr, rots, np.repeat(t_r[None], T, axis=0),
+                                 ref["extrinsics"])
 
     if args.head_motion != "off":
         mask = np.zeros(verts.shape[1], dtype=bool)
@@ -1226,6 +1298,30 @@ def cmd_retarget(args):
     np.save(args.out_verts, verts.astype(np.float32))
     _progress(1.0, "done")
     print(f"[MFM] Retargeted {T} frames onto the reference head (expr {args.expression}, head {args.head_motion})", flush=True)
+
+
+def cmd_editor_prep(args):
+    """Data for MFM Face Editor: the unposed neutral head of an identity and the expression basis.
+
+    GNM is linear in its expressions before skinning, so the editor in the ComfyUI process can turn a
+    dragged point into expression offsets without this worker.
+    """
+    g = _get_models(False)["gnm_np"]
+    data = np.load(args.in_npz)
+    fitted = data["identity"].astype(np.float32)
+    identity = _render_identity(fitted, args.identity_mode, args.prior_std, args.prior_seed, args.donor_npz)
+    neutral = np.asarray(g(identity, np.zeros(g.expression_dim, np.float32), np.zeros((g.num_joints, 3), np.float32),
+                           np.zeros(3, np.float32)), dtype=np.float32)
+    if args.identity_mode in ("clean_prior", "prior_swapped_mesh"):
+        S, c, d, _ = _size_match(g, fitted, identity)
+        neutral = ((neutral - c) * S + c + d).astype(np.float32)
+    basis = _CACHE_ROOT / "expression_basis_f16.npy"
+    if not basis.exists():
+        tmp = basis.with_name("expression_basis_f16.tmp.npy")
+        np.save(tmp, np.asarray(g.expression_basis, dtype=np.float16))
+        os.replace(tmp, basis)
+    np.save(args.out_neutral, np.asarray(neutral, dtype=np.float32))
+    _progress(1.0, "done")
 
 
 def cmd_mitsuba(args):
@@ -1343,6 +1439,15 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--prior_seed", type=int, default=42)
     pr.add_argument("--donor_npz", default="")
     pr.add_argument("--expression_scale", type=float, default=1.0)
+    pr.add_argument("--expr_delta_npy", default="", help="(T, E) float32 expression offsets (MFM Face Editor)")
+
+    pp = sub.add_parser("editor_prep")
+    pp.add_argument("--in_npz", required=True)
+    pp.add_argument("--out_neutral", required=True)
+    pp.add_argument("--identity_mode", default="original")
+    pp.add_argument("--prior_std", type=float, default=0.80)
+    pp.add_argument("--prior_seed", type=int, default=42)
+    pp.add_argument("--donor_npz", default="")
 
     pl = sub.add_parser("landmarks")
     pl.add_argument("--in_npz", required=True)
@@ -1379,7 +1484,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-_COMMANDS = {"extract": cmd_extract, "extract_multi": cmd_extract_multi, "rerender": cmd_rerender, "landmarks": cmd_landmarks, "mitsuba": cmd_mitsuba, "retarget": cmd_retarget}
+_COMMANDS = {"extract": cmd_extract, "extract_multi": cmd_extract_multi, "rerender": cmd_rerender, "landmarks": cmd_landmarks, "mitsuba": cmd_mitsuba, "retarget": cmd_retarget, "editor_prep": cmd_editor_prep}
 
 
 def main():

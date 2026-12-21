@@ -1,0 +1,746 @@
+{
+ "id": "10_vlm_auto_refine",
+ "revision": 0,
+ "last_node_id": 12,
+ "last_link_id": 18,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadVideo",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    320,
+    400
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      1
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadVideo"
+   },
+   "widgets_values": [
+    "example.mp4"
+   ]
+  },
+  {
+   "id": 2,
+   "type": "GetVideoComponents",
+   "pos": [
+    0,
+    440
+   ],
+   "size": [
+    320,
+    90
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 1
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [
+      2,
+      5,
+      10
+     ]
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "links": [
+      12,
+      16
+     ]
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "links": [
+      3,
+      13,
+      17
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "GetVideoComponents"
+   },
+   "widgets_values": []
+  },
+  {
+   "id": 3,
+   "type": "MFM_GNMExtractVideo",
+   "pos": [
+    370,
+    0
+   ],
+   "size": [
+    360,
+    380
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 2
+    },
+    {
+     "name": "render_options",
+     "type": "MFM_RENDER_OPTS",
+     "link": null
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 3,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "mesh_only",
+     "type": "IMAGE",
+     "links": []
+    },
+    {
+     "name": "mesh_overlay",
+     "type": "IMAGE",
+     "links": []
+    },
+    {
+     "name": "mfm_params",
+     "type": "MFM_PARAMS",
+     "links": [
+      4,
+      8
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MFM_GNMExtractVideo"
+   },
+   "widgets_values": [
+    24.0,
+    "mesh_only",
+    0.8,
+    42,
+    150,
+    200,
+    768,
+    true,
+    false,
+    "balanced",
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "id": 4,
+   "type": "SuperSAMMolmo3Loader",
+   "pos": [
+    370,
+    440
+   ],
+   "size": [
+    360,
+    130
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "molmo3",
+     "type": "MOLMO3_VLM",
+     "links": [
+      7
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SuperSAMMolmo3Loader"
+   },
+   "widgets_values": [
+    "supersam_molmo3_4b_int8_convrot.safetensors",
+    "auto"
+   ],
+   "color": "#2a3a5a",
+   "bgcolor": "#1d2a40"
+  },
+  {
+   "id": 5,
+   "type": "MFM_FaceTools",
+   "pos": [
+    780,
+    0
+   ],
+   "size": [
+    360,
+    330
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "mfm_params",
+     "type": "MFM_PARAMS",
+     "link": 4
+    },
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 5
+    },
+    {
+     "name": "render_options",
+     "type": "MFM_RENDER_OPTS",
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "tools",
+     "type": "MFM_AGENT_TOOLS",
+     "links": [
+      6
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MFM_FaceTools"
+   },
+   "widgets_values": [
+    "{}",
+    "all",
+    true,
+    "",
+    "original",
+    0.8,
+    42
+   ]
+  },
+  {
+   "id": 6,
+   "type": "MFM_VLMAgent",
+   "pos": [
+    1180,
+    0
+   ],
+   "size": [
+    440,
+    900
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "tools",
+     "type": "MFM_AGENT_TOOLS",
+     "link": 6
+    },
+    {
+     "name": "molmo3",
+     "type": "MOLMO3_VLM",
+     "link": 7
+    },
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "edits",
+     "type": "STRING",
+     "links": [
+      9
+     ]
+    },
+    {
+     "name": "log",
+     "type": "STRING",
+     "links": []
+    },
+    {
+     "name": "spans",
+     "type": "STRING",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MFM_VLMAgent"
+   },
+   "widgets_values": [
+    "auto",
+    "",
+    "You fix a 3D face mesh that was fitted to a video. The mesh (a smooth colored head) is drawn over the real person.\nGoal: the mesh must match the real face: head position, mouth, jaw, lips, tongue, eyes and brows.\n{task}\n\nCurrent span: frames {span_start}-{span_end} of {frames} (looking at frame {frame}).\nControls acting on this frame now: {state}\nProblems found here: {problems}\n\nImage: left = the real video, right = the mesh over the video (same zoom).\n\nTools:\n{tools}\n\nRecent actions:\n{history}\n\nReply with ONE JSON object and nothing else, for example:\n{{\"tool\": \"set\", \"args\": {{\"frame\": {frame}, \"controls\": {{\"tongue_out\": 0.8}}}}, \"why\": \"the tongue is out in the video\"}}\nUse small steps and look at the result. When the mesh matches, use \"next\".",
+    40,
+    6,
+    12,
+    384,
+    0.0,
+    0.95,
+    0,
+    1.05,
+    0,
+    "fixed",
+    false
+   ],
+   "color": "#2a5a3a",
+   "bgcolor": "#1d402a"
+  },
+  {
+   "id": 7,
+   "type": "MFM_GNMFaceEditor",
+   "pos": [
+    1670,
+    0
+   ],
+   "size": [
+    360,
+    330
+   ],
+   "flags": {},
+   "order": 7,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "mfm_params",
+     "type": "MFM_PARAMS",
+     "link": 8
+    },
+    {
+     "name": "edits",
+     "type": "STRING",
+     "link": 9,
+     "widget": {
+      "name": "edits"
+     }
+    },
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 10
+    },
+    {
+     "name": "render_options",
+     "type": "MFM_RENDER_OPTS",
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "mesh_only",
+     "type": "IMAGE",
+     "links": [
+      11
+     ]
+    },
+    {
+     "name": "mesh_overlay",
+     "type": "IMAGE",
+     "links": [
+      15
+     ]
+    },
+    {
+     "name": "mfm_params",
+     "type": "MFM_PARAMS",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MFM_GNMFaceEditor"
+   },
+   "widgets_values": [
+    "{}",
+    "original",
+    0.8,
+    42,
+    true
+   ]
+  },
+  {
+   "id": 8,
+   "type": "CreateVideo",
+   "pos": [
+    2080,
+    0
+   ],
+   "size": [
+    300,
+    130
+   ],
+   "flags": {},
+   "order": 8,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 11
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 12
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 13,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      14
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CreateVideo"
+   },
+   "widgets_values": [
+    24,
+    "auto",
+    "sRGB",
+    "auto",
+    "none"
+   ]
+  },
+  {
+   "id": 9,
+   "type": "SaveVideo",
+   "pos": [
+    2420,
+    0
+   ],
+   "size": [
+    380,
+    420
+   ],
+   "flags": {},
+   "order": 9,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 14
+    }
+   ],
+   "outputs": [],
+   "properties": {
+    "Node name for S&R": "SaveVideo"
+   },
+   "widgets_values": [
+    "MFM/refined_mesh_only",
+    "auto",
+    "auto"
+   ]
+  },
+  {
+   "id": 10,
+   "type": "CreateVideo",
+   "pos": [
+    2080,
+    470
+   ],
+   "size": [
+    300,
+    130
+   ],
+   "flags": {},
+   "order": 10,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 15
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 16
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 17,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      18
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CreateVideo"
+   },
+   "widgets_values": [
+    24,
+    "auto",
+    "sRGB",
+    "auto",
+    "none"
+   ]
+  },
+  {
+   "id": 11,
+   "type": "SaveVideo",
+   "pos": [
+    2420,
+    470
+   ],
+   "size": [
+    380,
+    420
+   ],
+   "flags": {},
+   "order": 11,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 18
+    }
+   ],
+   "outputs": [],
+   "properties": {
+    "Node name for S&R": "SaveVideo"
+   },
+   "widgets_values": [
+    "MFM/refined_overlay",
+    "auto",
+    "auto"
+   ]
+  },
+  {
+   "id": 12,
+   "type": "MarkdownNote",
+   "pos": [
+    0,
+    600
+   ],
+   "size": [
+    700,
+    560
+   ],
+   "flags": {},
+   "order": 12,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "properties": {
+    "Node name for S&R": "MarkdownNote"
+   },
+   "widgets_values": [
+    "## 10. Auto-refine the mesh with a VLM (Molmo-3)\n\nA vision-language model looks at the video beside the mesh and fixes it with the **Face Editor's own controls** (tongue_out, jaw_open, smile, blink, head move/scale/turn...). It never writes coordinates: it calls tools, and every change is a key you can review in the editor.\n\n**You need**\n- SuperSAM nodes: https://github.com/alisson-anjos/SuperSAM (install it like any custom node).\n- The SuperSAM checkpoint (Molmo-3 4B inside, only it is loaded here): https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors -> `ComfyUI/models/checkpoints`.\n\n**Nodes**\n- **SuperSAM Load Molmo-3 (VLM only)**: the default model. It watches video (finds the wrong spans) and points (the `align` tool pulls the mesh onto the real nose, chin, mouth corners, tongue).\n- Any VLM from **Load CLIP** (e.g. Qwen3.5) can go in `clip` instead: it judges and moves the sliders, without pointing.\n- **MFM Face Tools**: which controls the agent may use, head pose on/off, frames to fix.\n- **MFM VLM Agent** `mode`: `auto` finds the wrong spans (cheap checks + the model watching the clip) and fixes them; `marked` fixes only the frames you marked (M in the Face Editor, or `marked_frames`); `scan` only finds them.\n- The agent node shows live what the model sees, its reply as it types and each action, with **Pause / Resume / Stop**.\n\n**Review**: open the **Face Editor** to see the agent's keys. They come through the link; to keep hand edits, copy the agent's `edits` into the editor's widget and disconnect the link (or feed them to Face Tools `edits` and run again).\n"
+   ]
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "VIDEO"
+  ],
+  [
+   2,
+   2,
+   0,
+   3,
+   0,
+   "IMAGE"
+  ],
+  [
+   3,
+   2,
+   2,
+   3,
+   2,
+   "FLOAT"
+  ],
+  [
+   4,
+   3,
+   2,
+   5,
+   0,
+   "MFM_PARAMS"
+  ],
+  [
+   5,
+   2,
+   0,
+   5,
+   1,
+   "IMAGE"
+  ],
+  [
+   6,
+   5,
+   0,
+   6,
+   0,
+   "MFM_AGENT_TOOLS"
+  ],
+  [
+   7,
+   4,
+   0,
+   6,
+   1,
+   "MOLMO3_VLM"
+  ],
+  [
+   8,
+   3,
+   2,
+   7,
+   0,
+   "MFM_PARAMS"
+  ],
+  [
+   9,
+   6,
+   0,
+   7,
+   1,
+   "STRING"
+  ],
+  [
+   10,
+   2,
+   0,
+   7,
+   2,
+   "IMAGE"
+  ],
+  [
+   11,
+   7,
+   0,
+   8,
+   0,
+   "IMAGE"
+  ],
+  [
+   12,
+   2,
+   1,
+   8,
+   1,
+   "AUDIO"
+  ],
+  [
+   13,
+   2,
+   2,
+   8,
+   2,
+   "FLOAT"
+  ],
+  [
+   14,
+   8,
+   0,
+   9,
+   0,
+   "VIDEO"
+  ],
+  [
+   15,
+   7,
+   1,
+   10,
+   0,
+   "IMAGE"
+  ],
+  [
+   16,
+   2,
+   1,
+   10,
+   1,
+   "AUDIO"
+  ],
+  [
+   17,
+   2,
+   2,
+   10,
+   2,
+   "FLOAT"
+  ],
+  [
+   18,
+   10,
+   0,
+   11,
+   0,
+   "VIDEO"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 0.6,
+   "offset": [
+    40,
+    80
+   ]
+  }
+ },
+ "version": 0.4
+}

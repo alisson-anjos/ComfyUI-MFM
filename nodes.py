@@ -309,8 +309,17 @@ atexit.register(_WORKER.stop)
 # Helpers
 # --------------------------------------------------------------------------
 
-def _tensor_to_uint8(images: torch.Tensor) -> np.ndarray:
-    return (images.detach().clamp(0, 1) * 255.0).round().to(torch.uint8).cpu().numpy() if images.dtype != torch.uint8 else images.cpu().numpy()
+def _tensor_to_uint8(images: torch.Tensor, size: tuple[int, int] | None = None, chunk: int = 4) -> np.ndarray:
+    """IMAGE -> uint8 numpy, a few frames at a time (a 4K clip as one float op needs several full copies of
+    the video in RAM). `size` = (W, H) also resizes each chunk, so the full-size uint8 video is never held."""
+    T, H, W = images.shape[:3]
+    W_o, H_o = size or (W, H)
+    out = np.empty((T, H_o, W_o) + tuple(images.shape[3:]), dtype=np.uint8)
+    for i in range(0, T, chunk):
+        c = images[i:i + chunk].detach()
+        c = c.cpu().numpy() if c.dtype == torch.uint8 else (c.clamp(0, 1) * 255.0).round_().to(torch.uint8).cpu().numpy()
+        out[i:i + len(c)] = _resize_frames(c, W_o, H_o) if size else c
+    return out
 
 
 def _uint8_to_tensor(arr) -> torch.Tensor:
@@ -469,7 +478,7 @@ def _texture(render_options) -> dict | None:
 def _identity_args(mode: str, prior_std: float, prior_seed: int, donor: str = "") -> tuple[str, str]:
     """(worker identity mode, cache signature)."""
     if mode in ("clean_prior", "prior_swapped_mesh"):
-        return "clean_prior", f"prior_{prior_std:.3f}_{prior_seed}"
+        return "clean_prior", f"prior_sized_{prior_std:.3f}_{prior_seed}"  # face kept at the fitted size
     if mode in ("donor", "donor_npz") and donor:
         return "donor_npz", f"donor_{hashlib.blake2b(donor.encode(), digest_size=8).hexdigest()}"
     return "original", "original"
@@ -587,11 +596,11 @@ class MFM_GNMExtractVideo:
                 expression_freedom=1.0, temporal_smoothing=1.0):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         progress = _Progress()
-        frames_u8 = _tensor_to_uint8(images)
-        T, H, W = frames_u8.shape[:3]
+        T, H, W = images.shape[:3]
         W_s, H_s = _work_size(W, H, max_width)
-        frames_work = _resize_frames(frames_u8, W_s, H_s)
-        del frames_u8
+        frames_work = _tensor_to_uint8(images, (W_s, H_s))
+        if T == 1:  # a single picture: the fit needs two frames, so it sees the picture twice (outputs keep one)
+            frames_work = np.concatenate([frames_work, frames_work])
 
         mitsuba = _mitsuba_requested(render_options)
         id_mode = "clean_prior" if render_mode == "prior_swapped_mesh" else "original"
@@ -606,7 +615,7 @@ class MFM_GNMExtractVideo:
             mo, ov = _render(verts, str(out_npz), _opts(render_options), frames_work, progress.sub(0.92, 1.0),
                              texture=_texture(render_options))
         progress(1.0)
-        return (_uint8_to_tensor(mo), _uint8_to_tensor(ov), {"npz_path": str(out_npz)})
+        return (_uint8_to_tensor(mo[:T]), _uint8_to_tensor(ov[:T]), {"npz_path": str(out_npz)})
 
     @staticmethod
     def _mitsuba(out_npz: Path, verts: np.ndarray, frames: np.ndarray, keep_models_loaded: bool):
@@ -642,7 +651,7 @@ class MFM_GNMIdentitySwap:
                     ["clean_prior", "original", "donor"],
                     {
                         "default": "clean_prior",
-                        "tooltip": "clean_prior: neutral synthetic head shape N(0, prior_std) to avoid head-shape bias. original: fitted head. donor: borrow head shape from donor_params.",
+                        "tooltip": "clean_prior: neutral synthetic head shape N(0, prior_std) to avoid head-shape bias, scaled to the fitted face (same size and place, only the details change). original: fitted head. donor: borrow head shape from donor_params.",
                     },
                 ),
                 "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "Gaussian spread for clean_prior head shape (0.0 = mean template head, 0.80 = natural random head)."}),
@@ -678,6 +687,334 @@ class MFM_GNMIdentitySwap:
         W, H = int(d["size"][0]), int(d["size"][1])
         black = np.zeros((verts.shape[0], H, W, 3), dtype=np.uint8)
         return MFM_GNMExtractVideo._mitsuba(Path(npz), verts, black, keep_models_loaded)
+
+
+class MFM_GNMFaceEditor:
+    """Edit the mesh of a fitted clip by hand: drag points on the face at chosen frames (open the editor
+    from the node), e.g. pull the tongue out or open the mouth at specific moments."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "edit"
+    OUTPUT_NODE = True  # the editor panel lives on the node: its Load runs only this node
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mfm_params": ("MFM_PARAMS", {"tooltip": "From MFM GNM v4 Extract (or one person of the multi-person node)."}),
+                "edits": ("STRING", {"default": "{}", "multiline": True, "tooltip": "Written by the editor (button on the node). Clear to {} to remove every edit."}),
+                "identity_mode": (["original", "clean_prior"], {"default": "original", "tooltip": "Head shape of the output mesh, as in Identity Swap."}),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
+                "keep_models_loaded": ("BOOLEAN", {"default": True, "tooltip": "Keep the GNM worker warm between edits."}),
+            },
+            "optional": {
+                "images": ("IMAGE", {"tooltip": "The original video: shown beside the mesh in the editor and used for mesh_overlay."}),
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional: MFM GNM v4 Mesh Options (same look as the guide)."}),
+            },
+            "hidden": {"unique_id": "UNIQUE_ID"},
+        }
+
+    def edit(self, mfm_params, edits, identity_mode, prior_std, prior_seed, keep_models_loaded=True, images=None,
+             render_options=None, unique_id=None):
+        from . import editor
+
+        progress = _Progress()
+        npz = str(mfm_params["npz_path"])
+        sess, posed, frames, data = _editor_session(npz, identity_mode, prior_std, prior_seed, images, render_options,
+                                                    progress.sub(0.0, 0.3))
+        W, H = sess.size
+        opts, texture = _opts(render_options), _texture(render_options)
+        sess.edits_text = edits
+        if unique_id is not None:
+            editor.SESSIONS[str(unique_id)] = sess
+        ui = {"mfm_face_editor": [{"sid": f"{npz}|{identity_mode}|{prior_std}|{prior_seed}|{id(sess)}", "frames": int(len(posed))}]}
+        try:
+            run = json.loads(edits or "{}").get("run", "full")
+        except (json.JSONDecodeError, AttributeError):
+            run = "full"
+        if run == "load":  # the panel's Load: the editor is ready, the clip is rendered on a normal run
+            progress(1.0)
+            blank = torch.zeros((1, 64, 64, 3))
+            return {"ui": ui, "result": (blank, blank, {"npz_path": npz})}
+
+        keys = editor.parse_edits(edits)
+        ident = editor.parse_identity(edits)
+        out_npz = npz
+        verts = posed
+        if keys or ident:
+            delta = editor.edits_delta(keys, len(posed), data["expression_pca"].shape[1], _control_directions())
+            stem = Path(npz).stem
+            sig = editor.edits_signature(keys + ([{"identity": ident}] if ident else []))
+            out_npz = str(Path(npz).with_name(f"{stem}_edit_{sig}.npz"))
+            if not Path(out_npz).exists():
+                from .face_controls import apply_joints, joints_at
+
+                edited = dict(data)
+                edited["expression_pca"] = (data["expression_pca"] + delta).astype(np.float32)
+                if any(k.get("joints") for k in keys):  # GNM's own joints: eyes, head, neck, root translation
+                    rots, trans = data["rotations"].astype(np.float32).copy(), data["translation"].astype(np.float32).copy()
+                    for t in range(len(rots)):
+                        rots[t], trans[t] = apply_joints(rots[t], trans[t], joints_at(keys, t, editor.key_weight))
+                    edited["rotations"], edited["translation"] = rots, trans
+                if ident:  # the clip's shape: the worker adds it to whichever identity it renders
+                    edited["identity_edit"] = editor.identity_vector(ident, data["identity"].shape[-1])
+                tmp = Path(out_npz).with_suffix(".tmp.npz")
+                np.savez_compressed(tmp, **edited)
+                os.replace(tmp, out_npz)
+            verts = _pose_vertices(out_npz, identity_mode, prior_std, prior_seed, 1.0, "", keep_models_loaded,
+                                   progress.sub(0.3, 0.6))
+            if any(k.get("pose") for k in keys):  # head pose offsets: rigid, after GNM
+                from .face_controls import apply_pose, pose_at
+
+                centre = _editor_centre_mask()
+                verts = np.stack([apply_pose(verts[t], pose_at(keys, t, editor.key_weight), centre)
+                                  for t in range(len(verts))])
+        elif not keep_models_loaded:
+            _WORKER.stop()
+        mo, ov = _render(verts, npz, opts, frames, progress.sub(0.6, 1.0), texture=texture)
+        progress(1.0)
+        if ov is None:
+            ov = mo
+        return {"ui": ui, "result": (_uint8_to_tensor(mo), _uint8_to_tensor(ov), {"npz_path": out_npz})}
+
+
+_BASIS: dict = {}
+
+
+def _editor_session(npz: str, identity_mode: str, prior_std: float, prior_seed: int, images, render_options,
+                    progress: _Progress | None):
+    """An editor Session for a fit (Face Editor and Face Tools). Returns (session, posed, frames at fit size, npz data)."""
+    from . import editor
+
+    data = dict(np.load(npz))
+    W, H = int(data["size"][0]), int(data["size"][1])
+    posed = _pose_vertices(npz, identity_mode, prior_std, prior_seed, 1.0, "", True, progress)
+    frames = _tensor_to_uint8(images, (W, H)) if images is not None else None
+    if frames is not None and len(frames) < len(posed):
+        frames = np.concatenate([frames, np.repeat(frames[-1:], len(posed) - len(frames), axis=0)])
+    opts, texture = _opts(render_options), _texture(render_options)
+    sess = editor.Session(
+        npz=npz, posed=posed, neutral=_editor_neutral(npz, identity_mode, prior_std, prior_seed),
+        expr=data["expression_pca"].astype(np.float32), basis=_expression_basis(),
+        K=data["intrinsics"].astype(np.float32), size=(W, H), fps=float(data["fps"][0]),
+        handles=_editor_handles(), rigid_mask=_editor_rigid_mask(),
+        render_frame=lambda v, bg, w, h, fx: _render_one(v, bg, w, h, fx, opts, texture),
+        directions=_control_directions(), centre_mask=_editor_centre_mask(),
+    )
+    topo = _topology()
+    sess.triangles = np.asarray(topo.triangles, np.uint32)
+    sess.vertex_colors = np.asarray(topo.vertex_colors(opts), np.float32)
+    gnm = _gnm_forward()
+    if gnm is not None and "rotations" in data and "translation" in data and "extrinsics" in data:
+        sess.gnm = gnm
+        sess.identity = data["identity"].astype(np.float32)
+        sess.rotations = data["rotations"].astype(np.float32)
+        sess.translation = data["translation"].astype(np.float32)
+        sess.extrinsics = np.asarray(data["extrinsics"], np.float32).reshape(4, 4)
+    parts = np.zeros(len(topo.template), np.uint8)
+    for code, names in ((1, ("left_eye", "right_eye")), (2, ("upper_teeth_and_gums", "lower_teeth_and_gums")), (3, ("tongue",))):
+        for n in names:
+            g = topo.groups.get(n)
+            if g is not None:
+                parts[g] = code
+    sess.parts = parts
+    if frames is not None:
+        pw, ph = sess.preview_size
+        sess.frames = _resize_frames(frames[: len(posed)], pw, ph)
+    sess.frames_full = frames
+    return sess, posed, frames, data
+
+
+def _gnm_forward():
+    """GNM v4 in this process (numpy), for the editor's exact preview; None if the model file is not there yet."""
+    if "gnm" not in _BASIS:
+        path = _cache_root() / "gnm_cache" / "v4_0" / "gnm_head.npz"
+        if not path.exists():
+            return None
+        from .gnm_forward import GNMForward
+
+        _BASIS["gnm"] = GNMForward(str(path))
+    return _BASIS["gnm"]
+
+
+def _expression_basis() -> np.ndarray:
+    path = _cache_root() / "expression_basis_f16.npy"
+    if "b" not in _BASIS:
+        if not path.exists():
+            raise RuntimeError("[MFM] expression basis missing: the editor prep did not run.")
+        _BASIS["b"] = np.load(path).astype(np.float32)
+    return _BASIS["b"]
+
+
+def _editor_neutral(npz: str, identity_mode: str, prior_std: float, prior_seed: int) -> np.ndarray:
+    mode, sig = _identity_args(identity_mode, prior_std, prior_seed)
+    stem = Path(npz).stem
+    out = Path(npz).with_name(f"{stem}_neutral_{sig}.npy")
+    if not out.exists() or not (_cache_root() / "expression_basis_f16.npy").exists():
+        tmp = out.with_suffix(".tmp.npy")
+        _WORKER.run(["editor_prep", "--in_npz", npz, "--out_neutral", str(tmp), "--identity_mode", mode,
+                     "--prior_std", str(prior_std), "--prior_seed", str(prior_seed)], keep_models_loaded=True)
+        os.replace(tmp, out)
+    return np.load(out)
+
+
+def _editor_handles() -> list:
+    from . import editor
+
+    topo = _topology()
+    return editor.pick_handles(topo.template, topo.groups)
+
+
+def _control_directions() -> dict:
+    """Named expression controls (tongue_out, jaw_open, ...) as directions in GNM's expression space."""
+    if "dirs" not in _BASIS:
+        from . import face_controls
+
+        topo = _topology()
+        gnm = _gnm_forward()
+        _BASIS["dirs"] = face_controls.expression_directions(_expression_basis(), topo.template, _editor_handles(),
+                                                             topo.groups, gnm.expression_names if gnm is not None else None)
+    return _BASIS["dirs"]
+
+
+def _editor_centre_mask() -> np.ndarray:
+    topo = _topology()
+    m = topo.groups.get("hockey_mask")
+    return m if m is not None and m.any() else _editor_rigid_mask()
+
+
+def _editor_rigid_mask() -> np.ndarray:
+    topo = _topology()
+    m = np.zeros(len(topo.template), dtype=bool)
+    for n in ("forehead_region", "left_temple_region", "right_temple_region", "ears", "middle_brow_region"):
+        g = topo.groups.get(n)
+        if g is not None:
+            m |= g
+    return m
+
+
+def _render_one(verts: np.ndarray, bg: np.ndarray | None, W: int, H: int, fx: float, opts, texture):
+    mm = _comfy_mm()
+    dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    key = ("editor", opts.key(), str(dev), texture["id"] if texture else "")
+    r = _RENDERERS.get(key)
+    if r is None:
+        r = mfm_render.GNMRenderer(_topology(texture is not None), opts, dev, texture)
+        _RENDERERS[key] = r
+    b = torch.from_numpy(bg[None]) if bg is not None else None
+    mo, ov = r.render(torch.from_numpy(np.ascontiguousarray(verts[None])), fx, W, H, b)
+    return mo[0].numpy(), (ov[0].numpy() if ov is not None else None)
+
+
+class MFM_FaceTools:
+    """The Face Editor's controls as tools for an agent (MFM VLM Agent): look at a frame, set named controls,
+    align the mesh to points found in the video. Starts from the edits given (e.g. the Face Editor's)."""
+
+    CATEGORY = "MFM / Agent"
+    FUNCTION = "build"
+    RETURN_TYPES = ("MFM_AGENT_TOOLS",)
+    RETURN_NAMES = ("tools",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        from .face_controls import EXPRESSION_CONTROLS
+
+        return {
+            "required": {
+                "mfm_params": ("MFM_PARAMS", {"tooltip": "From MFM GNM v4 Extract."}),
+                "images": ("IMAGE", {"tooltip": "The original video: the agent compares the mesh with it."}),
+                "edits": ("STRING", {"default": "{}", "multiline": True, "tooltip": "Edits to start from (Face Editor format, with its marked frames)."}),
+                "controls": ("STRING", {"default": "all", "tooltip": "Expression controls the agent may use, comma separated, or all. Available: " + ", ".join(EXPRESSION_CONTROLS)}),
+                "allow_head_pose": ("BOOLEAN", {"default": True, "tooltip": "Let the agent move, scale and turn the whole head (fixes a mesh off the head)."}),
+                "marked_frames": ("STRING", {"default": "", "tooltip": "Frames to fix in mode 'marked', e.g. 12, 40-55 (added to the frames marked in the editor)."}),
+                "identity_mode": (["original", "clean_prior"], {"default": "original"}),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
+            },
+            "optional": {
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Same look as the guide (what the agent sees)."}),
+            },
+        }
+
+    def build(self, mfm_params, images, edits, controls, allow_head_pose, marked_frames, identity_mode, prior_std,
+              prior_seed, render_options=None):
+        from . import editor
+        from .face_tools import FaceTools, parse_frames
+
+        sess, posed, _, _ = _editor_session(str(mfm_params["npz_path"]), identity_mode, prior_std, prior_seed,
+                                            images, render_options, None)
+        try:
+            data = json.loads(edits or "{}")
+        except json.JSONDecodeError:
+            data = {}
+        keys = editor.parse_edits(edits)
+        marks = sorted(set(int(m) for m in (data.get("marks") or []) if 0 <= int(m) < len(posed))
+                       | set(parse_frames(marked_frames, len(posed))))
+        allowed = None if controls.strip().lower() in ("", "all") else [c.strip() for c in controls.split(",") if c.strip()]
+        return (FaceTools(sess, keys, allowed, bool(allow_head_pose), marks),)
+
+
+class MFM_VLMAgent:
+    """A vision-language model fixes the mesh with the tools, turn by turn, live on the node (Stop / Pause).
+    Molmo-3 (SuperSAM Load Molmo-3) is the default: it watches video and finds positions. Any VLM from Load CLIP
+    works too (it judges and moves the sliders; no pointing)."""
+
+    CATEGORY = "MFM / Agent"
+    FUNCTION = "run"
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("edits", "log", "spans")
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        from .agent import DEFAULT_TEMPLATE
+
+        return {
+            "required": {
+                "tools": ("MFM_AGENT_TOOLS",),
+                "mode": (["auto", "marked", "scan"], {"default": "auto", "tooltip": "auto: find the wrong spans, then fix them. marked: fix only the marked frames. scan: only find and mark the spans (review them in the editor)."}),
+                "task": ("STRING", {"default": "", "multiline": True, "tooltip": "Extra instructions, e.g. 'Only fix the tongue.'"}),
+                "prompt_template": ("STRING", {"default": DEFAULT_TEMPLATE, "multiline": True, "tooltip": "Prompt of each fix turn. Fields: {task} {span_start} {span_end} {frames} {frame} {state} {problems} {tools} {history}."}),
+                "max_steps": ("INT", {"default": 40, "min": 1, "max": 1000, "tooltip": "Model turns in total (fix phase)."}),
+                "steps_per_span": ("INT", {"default": 6, "min": 1, "max": 50}),
+                "max_spans": ("INT", {"default": 12, "min": 1, "max": 200}),
+                "max_new_tokens": ("INT", {"default": 384, "min": 32, "max": 8192, "tooltip": "Longest reply per turn."}),
+                "temperature": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "top_p": ("FLOAT", {"default": 0.95, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "top_k": ("INT", {"default": 0, "min": 0, "max": 1000}),
+                "repetition_penalty": ("FLOAT", {"default": 1.05, "min": 0.8, "max": 2.0, "step": 0.01}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 2147483647}),
+            },
+            "optional": {
+                "molmo3": ("MOLMO3_VLM", {"tooltip": "SuperSAM Load Molmo-3 (VLM only). Default model: sees video and points; enables the align tool."}),
+                "clip": ("CLIP", {"tooltip": "Or any vision-language model from Load CLIP (Qwen3.5...)."}),
+                "thinking": ("BOOLEAN", {"default": False, "tooltip": "CLIP models: think before answering (slower)."}),
+            },
+            "hidden": {"unique_id": "UNIQUE_ID"},
+        }
+
+    def run(self, tools, mode, task, prompt_template, max_steps, steps_per_span, max_spans, max_new_tokens, temperature,
+            top_p, top_k, repetition_penalty, seed, molmo3=None, clip=None, thinking=False, unique_id=None):
+        from . import agent
+
+        vlm = agent.as_vlm(molmo3, clip, thinking)
+        pointer = molmo3 if molmo3 is not None else None
+        gen = dict(max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k,
+                   repetition_penalty=repetition_penalty, seed=seed)
+        send = None
+        try:
+            from server import PromptServer
+
+            send = PromptServer.instance.send_sync
+        except Exception:
+            pass
+        edits, log_text, spans = agent.run_agent(
+            vlm, tools, mode=mode, task=task, template=prompt_template, gen=gen, max_steps=max_steps,
+            steps_per_span=steps_per_span, max_spans=max_spans, pointer=pointer, node_id=unique_id, send=send)
+        return {"ui": {"text": [log_text]}, "result": (edits, log_text, json.dumps(spans))}
 
 
 class MFM_GNMRetargetToImage:
@@ -1068,7 +1405,7 @@ class MFM_BodyHeadMerge:
 
         frames = None
         if images is not None:
-            frames = _resize_frames(_tensor_to_uint8(images[:T]), W, H)
+            frames = _tensor_to_uint8(images[:T], (W, H))
         ho = _opts(render_options)
         if neck_from == "mhr":
             ho = mfm_render.RenderOptions.from_dict({**(render_options or {}), "head_cut": "jaw"})
@@ -1172,7 +1509,7 @@ def _person_masks(masks: list, T: int, W_s: int, H_s: int) -> np.ndarray | None:
         if a.ndim == 2:
             a = a[None]
         if a.shape[0] not in (1, T):
-            raise ValueError(f"person_{p + 1}_mask has {a.shape[0]} frames, the video has {T}.")
+            raise ValueError(f"person {p + 1}'s mask has {a.shape[0]} frames, the video has {T}.")
         for t in range(T):
             out[p, t] = cv2.resize((a[min(t, a.shape[0] - 1)] > 0.5).astype(np.uint8) * 255, (W_s, H_s),
                                    interpolation=cv2.INTER_NEAREST)
@@ -1222,23 +1559,35 @@ class MFM_GNMExtractMultiPerson:
                 "person_2_mask": ("MASK", {"tooltip": "Optional: the same for person 2 (<Picture 2>)."}),
                 "when_lost": (["hide", "estimate"], {"default": "hide", "tooltip": "Frames where a person is not seen (turned away, out of frame, another shot): hide = draw no mesh there; estimate = draw the pose the fit bridges from the frames around."}),
                 "shot_cuts": ("BOOLEAN", {"default": True, "tooltip": "Find camera cuts and look for every person again after each one (a person may come back elsewhere in the frame)."}),
+                "identity_mode": (["original", "clean_prior"], {"default": "original", "tooltip": "Head shape of the meshes. original: each person's fitted head. clean_prior: a random synthetic head (nose, jaw, lips, brows) with the same motion, kept at the fitted face's size and place so it still covers the face, so the generated face follows the reference pictures and not the shape of the people in the video (the Face Motion LoRA was trained with both)."}),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "clean_prior: how far the head is from the average head (0 = average, 0.8 = natural variety)."}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647, "tooltip": "clean_prior: which random head. Person k uses prior_seed + k - 1."}),
             },
         }
 
     def extract(self, images, fps, max_people, cal_steps, temp_steps, max_width, fast_landmarks,
                 keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0,
-                person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True):
-        progress = _Progress()
-        frames_u8 = _tensor_to_uint8(images)
-        T, H, W = frames_u8.shape[:3]
+                person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True,
+                identity_mode="original", prior_std=0.80, prior_seed=42, person_masks=None, person_colors=False,
+                frames_work=None, progress=None):
+        """`person_masks` (Python callers, e.g. the Mesh Picker): up to 4 masks instead of person_1/2_mask.
+        `person_colors`: each person in its own palette (blue, red, green, gold) instead of the color_mode."""
+        progress = progress or _Progress()
+        T, H, W = images.shape[:3]
         W_s, H_s = _work_size(W, H, max_width)
-        frames_work = _resize_frames(frames_u8, W_s, H_s)
-        del frames_u8
-        masks = _person_masks([person_1_mask, person_2_mask], T, W_s, H_s)
+        if frames_work is None:
+            frames_work = _tensor_to_uint8(images, (W_s, H_s))
+        T_out = T
+        if frames_work.shape[0] == 1:  # a single picture: the fit needs two frames
+            frames_work, T = np.concatenate([frames_work, frames_work]), 2
+            images = images[:1].expand(2, *images.shape[1:])
+            person_masks = [m if m is None or m.ndim == 2 or m.shape[0] != 1 else m.expand(2, *m.shape[1:]) for m in (person_masks or [])] or None
+        masks = _person_masks(list(person_masks) if person_masks else [person_1_mask, person_2_mask], T, W_s, H_s)
         paths = _fit_people(frames_work, fps, max_people if masks is None else len(masks), cal_steps, temp_steps,
                             fast_landmarks, float(expression_freedom), float(temporal_smoothing), True,
                             progress.sub(0.0, 0.85), masks=masks, shot_cuts=bool(shot_cuts))
-        verts = [_pose_vertices(str(p), "original", 0.8, 42, 1.0, "", True, None) for p in paths]
+        verts = [_pose_vertices(str(p), identity_mode, float(prior_std), int(prior_seed) + k, 1.0, "", True, None)
+                 for k, p in enumerate(paths)]
         if when_lost == "hide":
             verts = [_hide_absent(v, p) for v, p in zip(verts, paths)]
         if not keep_models_loaded:
@@ -1250,15 +1599,17 @@ class MFM_GNMExtractMultiPerson:
         mm = _comfy_mm()
         dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         topo = mfm_render.repeat_topology(topo1, len(paths))
-        # Every person is drawn in the Mesh Options color_mode (gnm_studio for Face Motion v2).
-        vcol = np.tile(topo1.vertex_colors(opts), (len(paths), 1))
+        if person_colors:  # person k in palette k: the mesh tells which person is <Picture k>
+            vcol = np.concatenate([mfm_render.person_vertex_colors(topo1, k) for k in range(len(paths))], axis=0)
+        else:  # every person in the Mesh Options color_mode (gnm_studio for Face Motion v2)
+            vcol = np.tile(topo1.vertex_colors(opts), (len(paths), 1))
         r = mfm_render.GNMRenderer(topo, opts, dev, vertex_colors=vcol)
         allv = torch.from_numpy(np.concatenate(verts, axis=1))
         mo, ov = r.render(allv, fx, W_s, H_s, torch.from_numpy(frames_work))
         progress(1.0)
         people = {"npz_paths": [str(p) for p in paths], "colors": [mfm_render.PERSON_PALETTES[k % 4]["name"] for k in range(len(paths))],
                   "present": [np.load(p)["present"].astype(bool).tolist() if "present" in np.load(p).files else None for p in paths]}
-        return (_uint8_to_tensor(mo), _uint8_to_tensor(ov), people, len(paths))
+        return (_uint8_to_tensor(mo[:T_out]), _uint8_to_tensor(ov[:T_out]), people, len(paths))
 
 
 class MFM_KeyFrames:
@@ -1356,6 +1707,9 @@ NODE_CLASS_MAPPINGS = {
     "MFM_GNMExtractMultiPerson": MFM_GNMExtractMultiPerson,
     "MFM_ReferencePictures": MFM_ReferencePictures,
     "MFM_KeyFrames": MFM_KeyFrames,
+    "MFM_GNMFaceEditor": MFM_GNMFaceEditor,
+    "MFM_FaceTools": MFM_FaceTools,
+    "MFM_VLMAgent": MFM_VLMAgent,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1371,4 +1725,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MFM_GNMExtractMultiPerson": "MFM GNM v4 Extract Multi-Person (color-coded meshes)",
     "MFM_ReferencePictures": "MFM Reference Pictures (1-2, for the VLM)",
     "MFM_KeyFrames": "MFM Key Frames (for the VLM)",
+    "MFM_GNMFaceEditor": "MFM GNM v4 Face Editor (drag points, keyframes)",
+    "MFM_FaceTools": "MFM Face Tools (for the VLM agent)",
+    "MFM_VLMAgent": "MFM VLM Agent (auto-refine the mesh)",
 }
