@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -108,17 +109,21 @@ def _supersam():
     return cls, sys.modules[cls.__module__]
 
 
-DEFAULT_MODEL = "supersam_molmo3_4b_int8_convrot.safetensors"
+DEFAULT_MODEL = "sam3.1_multiplex_fp16.safetensors"   # ComfyUI's own SAM 3.1: no other node pack
+SAM31_URL = "https://huggingface.co/Comfy-Org/sam3.1/blob/main/checkpoints/sam3.1_multiplex_fp16.safetensors"
+SUPERSAM_MODEL = "supersam_molmo3_4b_int8_convrot.safetensors"
 SUPERSAM_URL = "https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors"
 _ENGINES: "OrderedDict[str, dict]" = OrderedDict()   # loaded models, by checkpoint name (kept between runs)
 
 
 def model_choices() -> list[str]:
-    """Super SAM checkpoints first (the default on top), then plain SAM 3.1 ones, from models/checkpoints."""
+    """SAM 3.1 (the default) on top, then Super SAM and other SAM checkpoints, from models/checkpoints."""
     import folder_paths
 
     names = [n for n in folder_paths.get_filename_list("checkpoints") if "sam3" in n.lower() or "supersam" in n.lower()]
     names.sort(key=lambda n: (0 if n.endswith(DEFAULT_MODEL) else 1 if "supersam" in n.lower() else 2, n.lower()))
+    if not any(n.endswith(SUPERSAM_MODEL) for n in names):
+        names.append(SUPERSAM_MODEL)  # offered even before it is downloaded (the error says where to get it)
     return names if any(n.endswith(DEFAULT_MODEL) for n in names) else [DEFAULT_MODEL, *names]
 
 
@@ -136,7 +141,8 @@ def load_engine(name: str) -> dict:
         return _ENGINES[name]
     path = folder_paths.get_full_path("checkpoints", name)
     if path is None:
-        hint = f" Download it into models/checkpoints: {SUPERSAM_URL}" if name.endswith(DEFAULT_MODEL) else ""
+        url = SAM31_URL if name.endswith(DEFAULT_MODEL) else SUPERSAM_URL if name.endswith(SUPERSAM_MODEL) else ""
+        hint = f" Download it into models/checkpoints: {url}" if url else ""
         raise RuntimeError(f"MFM Mesh Picker: {name} is not in models/checkpoints.{hint}")
     _ENGINES.clear()   # one model in memory
     if is_supersam(name):
@@ -160,6 +166,53 @@ def load_engine(name: str) -> dict:
     return eng
 
 
+def engine(sess: dict) -> dict:
+    """The session's model, loaded only when something needs it (a run with every track cached loads nothing)."""
+    if sess.get("ext") is not None:
+        return sess["ext"]
+    return load_engine(sess["model"])
+
+
+def unload(sess: dict | None = None) -> None:
+    """Free the picker's models from VRAM (and drop the ones it loaded itself). Tracks and outlines stay cached."""
+    import gc
+
+    import comfy.model_management as mm
+
+    def off_gpu(pipe: dict, drop: bool) -> None:
+        if pipe.get("_native_sam31") is not None:
+            patchers.append(pipe["_native_sam31"])
+        for v in list(pipe.values()):
+            if isinstance(v, torch.nn.Module):
+                v.to("cpu")
+        if drop:
+            pipe.clear()
+
+    patchers = []
+    for eng in list(_ENGINES.values()):
+        if eng["kind"] == "sam31":
+            patchers += [eng["model"], getattr(eng["clip"], "patcher", None)]
+        else:  # a Super SAM the picker loaded: off the GPU, then let it go
+            off_gpu(eng["pipe"], drop=True)
+    for s in list(_SESSIONS.values()):
+        if s.get("sam31") is not None:
+            patchers.append(s["sam31"])
+        s["sam31"] = None
+        s["cond"] = None
+        ext = s.get("ext")
+        if ext is not None:  # a pipe from the workflow: not ours to drop, move it off the GPU
+            off_gpu(ext["pipe"], drop=False)
+    for p in patchers:
+        if p is not None:
+            try:
+                mm.unload_model_and_clones(p)
+            except Exception:
+                pass
+    _ENGINES.clear()
+    gc.collect()
+    mm.soft_empty_cache()
+
+
 def _frame_tensor(sess: dict, f: int) -> torch.Tensor:
     return torch.from_numpy(sess["frames"][f]).float().div(255.0)[None]
 
@@ -169,7 +222,7 @@ def candidates(sess: dict, f: int) -> list[tuple[float, np.ndarray]]:
     cache = sess["cands"]
     if f in cache:
         return cache[f]
-    eng = sess["engine"]
+    eng = engine(sess)
     inst: list = []
     if eng["kind"] == "supersam":
         cls, _ = _supersam()
@@ -199,7 +252,7 @@ def candidates(sess: dict, f: int) -> list[tuple[float, np.ndarray]]:
 def _text_cond(sess: dict):
     """SAM 3.1 text conditioning for the prompt; each comma-separated part may find up to 8 objects."""
     if sess.get("cond") is None:
-        clip = sess["engine"]["clip"]
+        clip = engine(sess)["clip"]
         parts = [p.strip() for p in sess["prompt"].split(",") if p.strip()] or ["person"]
         text = ", ".join(p if ":" in p else f"{p}:8" for p in parts)
         sess["cond"] = clip.encode_from_tokens_scheduled(clip.tokenize(text))
@@ -208,7 +261,7 @@ def _text_cond(sess: dict):
 
 def _sam31(sess: dict):
     """The SAM 3.1 that clicks points and tracks: ComfyUI's own, or the one inside the Super SAM checkpoint."""
-    eng = sess["engine"]
+    eng = engine(sess)
     if eng["kind"] == "sam31":
         return eng["model"]
     if sess.get("sam31") is None:
@@ -288,6 +341,10 @@ def person_track(sess: dict, state: dict, k: int, T: int, status=None) -> np.nda
     key = _track_key(state, k)
     if key in sess["tracks"]:
         return sess["tracks"][key]
+    disk = _disk_track(sess, key)
+    if disk is not None:
+        sess["tracks"][key] = disk
+        return disk
     H, W = sess["frames"].shape[1:3]
     out = np.zeros((T, H, W), bool)
     picks = [(f, ids) for f, ids in picks_of(state, k).items() if 0 <= f < T]
@@ -303,13 +360,55 @@ def person_track(sess: dict, state: dict, k: int, T: int, status=None) -> np.nda
         if lo < f:
             out[lo:f + 1] = _track(sess, f, m, lo)[::-1]
     sess["tracks"][key] = out
+    _save_track(sess, key, out)
     while len(sess["tracks"]) > 6:
         sess["tracks"].pop(next(iter(sess["tracks"])))
     return out
 
 
 def cached_track(sess: dict, state: dict, k: int):
-    return sess["tracks"].get(_track_key(state, k)) if picks_of(state, k) else None
+    if not picks_of(state, k):
+        return None
+    key = _track_key(state, k)
+    if key not in sess["tracks"]:
+        disk = _disk_track(sess, key)
+        if disk is None:
+            return None
+        sess["tracks"][key] = disk
+    return sess["tracks"][key]
+
+
+def _track_file(sess: dict, key: str) -> Path:
+    return sess["dir"] / f"track_{hashlib.sha1(key.encode()).hexdigest()[:16]}.npz"
+
+
+def _disk_track(sess: dict, key: str):
+    """A track saved by an earlier run (also after a ComfyUI restart): no segmentation again."""
+    p = _track_file(sess, key)
+    if not p.exists():
+        return None
+    try:
+        os.utime(sess["dir"])  # recently used: trimmed last
+        d = np.load(p)
+        return np.unpackbits(d["bits"], count=int(np.prod(d["shape"]))).reshape(tuple(d["shape"])).astype(bool)
+    except Exception:
+        return None
+
+
+def _save_track(sess: dict, key: str, out: np.ndarray) -> None:
+    try:
+        sess["dir"].mkdir(parents=True, exist_ok=True)
+        p = _track_file(sess, key)
+        tmp = p.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, bits=np.packbits(out.reshape(-1)), shape=np.array(out.shape))
+        os.replace(tmp, p)
+        for old in sorted(sess["dir"].glob("track_*.npz"), key=lambda q: q.stat().st_mtime)[:-6]:
+            old.unlink(missing_ok=True)  # the last 6 tracks of this video, like in memory
+        from .nodes import _trim_cache
+
+        _trim_cache(keep=[sess["dir"]])  # the whole MFM cache stays under MFM_CACHE_MAX_GB (2 GB), oldest first
+    except OSError:
+        pass
 
 
 # -------------------------------------------------------------------------------------------------------- session
@@ -323,19 +422,24 @@ def _video_key(images: torch.Tensor) -> str:
     return h.hexdigest()[:16]
 
 
-def session_for(images: torch.Tensor, engine: dict, prompt: str, threshold: float) -> tuple[str, dict]:
-    sid = hashlib.sha1(f"{_video_key(images)}|{id(engine)}|{prompt}|{threshold:.3f}".encode()).hexdigest()[:16]
+def session_for(images: torch.Tensor, model: str, ext: dict | None, prompt: str, threshold: float) -> tuple[str, dict]:
+    """The frames, outlines and tracks of one video for one model and prompt. Keyed by the model's name (not the loaded
+    object), so unloading the model keeps everything; tracks also live on disk."""
+    sid = hashlib.sha1(f"{_video_key(images)}|{model}|{prompt}|{threshold:.3f}".encode()).hexdigest()[:16]
     sess = _SESSIONS.get(sid)
     if sess is None:
         T, H, W = images.shape[:3]
         sc = min(1.0, VIEW_SIDE / max(H, W))
         size = (max(16, round(W * sc)), max(16, round(H * sc)))
-        sess = {"frames": _tensor_to_uint8(images[..., :3], size), "engine": engine, "prompt": prompt, "threshold": threshold,
+        from .nodes import CACHE_DIR
+
+        sess = {"frames": _tensor_to_uint8(images[..., :3], size), "model": model, "ext": ext, "dir": CACHE_DIR / f"meshpick_{sid}",
+                "prompt": prompt, "threshold": threshold,
                 "cands": {}, "points": {}, "tracks": {}, "sam31": None, "cond": None, "lock": threading.Lock(), "files": {}}
         _SESSIONS[sid] = sess
         while len(_SESSIONS) > MAX_SESSIONS:
             _SESSIONS.popitem(last=False)
-    sess["engine"] = engine
+    sess["ext"] = ext
     _SESSIONS.move_to_end(sid)
     return sid, sess
 
@@ -524,32 +628,32 @@ class MFM_MeshPicker:
             "required": {
                 "images": req.pop("images"),
                 "fps": req.pop("fps"),
-                "sam_model": (model_choices(), {"default": DEFAULT_MODEL, "tooltip": "Finds, clicks and tracks the people. Super SAM (default, needs the SuperSAM nodes): Molmo-3 finds them, its SAM 3.1 tracks. A plain SAM 3.1 checkpoint (sam3.1_multiplex) works with ComfyUI alone. Loaded once and kept."}),
+                "sam_model": (model_choices(), {"default": DEFAULT_MODEL, "tooltip": "Finds, clicks and tracks the people. sam3.1_multiplex (default): ComfyUI's own SAM 3.1, no other node pack. Super SAM (supersam_molmo3_4b_int8_convrot, needs the SuperSAM nodes): Molmo-3 finds the people, better in hard scenes (crowds, small or covered faces, a described person)."}),
                 "prompt": ("STRING", {"default": "person", "tooltip": "What Super SAM outlines to click (any language). Points pick anything else."}),
                 "threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.95, "step": 0.05, "tooltip": "Super SAM confidence for the clickable objects."}),
-                "color_mode": (["per_person", *mfm_render.COLOR_MODES], {"default": "per_person", "tooltip": "per_person: person 1 blue, person 2 red, so the mesh says which person is <Picture 1> / <Picture 2>. Any other mode draws both people in that look (it overrides the Mesh Options color_mode)."}),
+                "color_mode": (["per_person", *mfm_render.COLOR_MODES], {"default": "per_person", "tooltip": "The look of the meshes (it overrides the Mesh Options color_mode). per_person: the flat blue / red palettes. gnm_studio is the Face Motion v2 look."}),
+                "person_colors": ("BOOLEAN", {"default": True, "tooltip": "On: each person in its own hue within the look (person 1 as the look, e.g. gnm_studio cyan; person 2 red), so the mesh says who is <Picture 1> / <Picture 2>. Off: everyone in the same color. regions and normals always keep their own colors."}),
                 **req,
                 "selection": ("STRING", {"default": "{}", "multiline": False}),
             },
             "optional": {
+                "unload_model": ("BOOLEAN", {"default": True, "tooltip": "Free the picker's model from VRAM after a normal run (Load frames and Track keep it, for clicking). Tracks are cached (also on disk), so running the workflow again does not segment again."}),
                 "super_sam_pipe": ("SUPER_SAM_PIPE", {"tooltip": "Optional: a Super SAM loaded elsewhere in the workflow (shares it, sam_model is ignored)."}),
                 **opt,
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
-    def pick(self, images, fps, sam_model, prompt, threshold, color_mode="per_person", selection="{}", super_sam_pipe=None,
+    def pick(self, images, fps, sam_model, prompt, threshold, color_mode="per_person", person_colors=True, selection="{}",
+             unload_model=True, super_sam_pipe=None,
              unique_id=None, **kw):
         status = _Status(unique_id)
         state = parse_state(selection)
         T = int(images.shape[0])
         status("loading the frames", 0.0)
-        if super_sam_pipe is not None:
-            engine = _ENGINES.setdefault(f"pipe:{id(super_sam_pipe)}", {"kind": "supersam", "pipe": super_sam_pipe})
-        else:
-            status(f"loading {sam_model}", 0.0)
-            engine = load_engine(sam_model)
-        sid, sess = session_for(images, engine, str(prompt).strip() or "person", float(threshold))
+        ext = {"kind": "supersam", "pipe": super_sam_pipe} if super_sam_pipe is not None else None
+        model = "super_sam_pipe" if ext is not None else sam_model
+        sid, sess = session_for(images, model, ext, str(prompt).strip() or "person", float(threshold))
         people = [k for k in range(1, MAX_PEOPLE + 1) if picks_of(state, k)]
         lines, tracks = [], {}
         with sess["lock"]:
@@ -578,8 +682,10 @@ class MFM_MeshPicker:
                 kw["render_options"] = {**(kw.get("render_options") or {}), "color_mode": color_mode}
             mo, ov, ppl, n = MFM_GNMExtractMultiPerson().extract(
                 images, fps, len(masks) if masks else MAX_PEOPLE, person_masks=masks or None,
-                person_colors=color_mode == "per_person", progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
+                person_colors=color_mode == "per_person", person_hues=bool(person_colors) and color_mode != "per_person", progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
             lines.append(f"{n} mesh(es)")
+            if unload_model:
+                unload()
         else:
             lines.append("frames loaded" if state["run"] == "load" else "people tracked (run the workflow for the meshes)")
         status("making the previews", 0.97, log=False)

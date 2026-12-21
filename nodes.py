@@ -1568,10 +1568,11 @@ class MFM_GNMExtractMultiPerson:
     def extract(self, images, fps, max_people, cal_steps, temp_steps, max_width, fast_landmarks,
                 keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0,
                 person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True,
-                identity_mode="original", prior_std=0.80, prior_seed=42, person_masks=None, person_colors=False,
+                identity_mode="original", prior_std=0.80, prior_seed=42, person_masks=None, person_colors=False, person_hues=False,
                 frames_work=None, progress=None):
         """`person_masks` (Python callers, e.g. the Mesh Picker): up to 4 masks instead of person_1/2_mask.
-        `person_colors`: each person in its own palette (blue, red, green, gold) instead of the color_mode."""
+        `person_colors`: each person in its own palette (blue, red, green, gold) instead of the color_mode.
+        `person_hues`: each person in the color_mode's look, turned to that person's hue (person 1 keeps the look)."""
         progress = progress or _Progress()
         T, H, W = images.shape[:3]
         W_s, H_s = _work_size(W, H, max_width)
@@ -1601,6 +1602,8 @@ class MFM_GNMExtractMultiPerson:
         topo = mfm_render.repeat_topology(topo1, len(paths))
         if person_colors:  # person k in palette k: the mesh tells which person is <Picture k>
             vcol = np.concatenate([mfm_render.person_vertex_colors(topo1, k) for k in range(len(paths))], axis=0)
+        elif person_hues:  # the look, one hue per person (gnm_studio: cyan, then red...)
+            vcol = np.concatenate([mfm_render.person_look_colors(topo1, k, opts) for k in range(len(paths))], axis=0)
         else:  # every person in the Mesh Options color_mode (gnm_studio for Face Motion v2)
             vcol = np.tile(topo1.vertex_colors(opts), (len(paths), 1))
         r = mfm_render.GNMRenderer(topo, opts, dev, vertex_colors=vcol)

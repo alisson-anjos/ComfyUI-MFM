@@ -111,9 +111,11 @@ Draws the mesh over the head(s) of the original video. It handles several people
 The multi-person extractor with manual picking, in one node, with a panel built like the BFS Video Segment Picker. Up to two people: person 1 = **blue** mesh = `<Picture 1>`, person 2 = **red** = `<Picture 2>`.
 
 The node loads its model itself (`sam_model`, from `models/checkpoints`, kept loaded between runs); no loader node is needed:
-- **Super SAM** (default, [`supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors)): Molmo-3 finds the people, the SAM 3.1 inside the checkpoint segments and tracks them. Needs the [SuperSAM](https://github.com/alisson-anjos/SuperSAM) nodes installed.
-- **SAM 3.1** (`sam3.1_multiplex`): ComfyUI's own SAM 3.1 finds the people from the text `prompt`, segments and tracks them. Works with ComfyUI alone, no other node pack.
+- **SAM 3.1** (default, [`sam3.1_multiplex_fp16.safetensors`](https://huggingface.co/Comfy-Org/sam3.1/blob/main/checkpoints/sam3.1_multiplex_fp16.safetensors), 1.7 GB): ComfyUI's own SAM 3.1 finds the people from the text `prompt`, segments and tracks them. Works with ComfyUI alone, no other node pack.
+- **Super SAM** ([`supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors), 7.5 GB): Molmo-3 finds the people, the SAM 3.1 inside the checkpoint segments and tracks them. Better in hard scenes: crowds, small or covered faces, a described person (`prompt = the woman in red`). Needs the [SuperSAM](https://github.com/alisson-anjos/SuperSAM) nodes installed.
 - `super_sam_pipe` (optional) shares a Super SAM already loaded elsewhere in the workflow; `sam_model` is then ignored.
+- The model loads only when something needs it: finding people on a frame, points or tracking. `unload_model` (on by default) frees it from VRAM after a normal run; Load frames and Track keep it, for clicking.
+- Tracks are cached in memory and on disk (inside the MFM cache, which stays under `MFM_CACHE_MAX_GB`, 2 GB by default, oldest first). Running the workflow again, even after a ComfyUI restart, does not segment or track again unless the picks change.
 
 1. Press **▶ Load frames** (runs only this node). The strip of frames and the whole-video scrubber fill in.
 2. Choose person 1 or 2 at the top, click a frame, then click that person. The model outlines what it finds (`prompt`, default `person`): hover one to see it, click to pick it (click again to unpick). **📍 Points** makes an object from keep / exclude points (SAM 3.1) for anyone it missed.
@@ -123,7 +125,7 @@ The node loads its model itself (`sam_model`, from `models/checkpoints`, kept lo
    - With **auto** on (off by default), a changed pick tracks again by itself.
 4. Run the workflow for the meshes; the scrubber then shows them over the video. No mesh where a person's mask is empty (`when_lost = hide`).
 
-Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode = per_person` (default) draws person 1 blue and person 2 red; any other mode (`silky_blue`, `regions`, `normals`, `flat_gray`, `gnm_studio`) draws both people in that look and overrides the Mesh Options `color_mode`. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
+Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode` is the look (it overrides the Mesh Options `color_mode`): `per_person` (default) is the flat blue / red palettes, or any look (`gnm_studio`, `silky_blue`, `flat_gray`, `regions`, `normals`). With `person_colors` on (default), each person gets its own hue in that look: person 1 keeps the look (gnm_studio cyan), person 2 turns red, with the same shading; `regions` and `normals` keep their own colors. Off: everyone in the same color. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
 
 ### MFM GNM v4 Extract Multi-Person (`MFM_GNMExtractMultiPerson`)
 For one or several people in one video.

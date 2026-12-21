@@ -219,6 +219,41 @@ def person_vertex_colors(topology: "MeshTopology", k: int) -> np.ndarray:
     return col
 
 
+def _hue(rgb) -> float:
+    import colorsys
+
+    srgb = [c ** (1 / 2.2) for c in rgb]
+    return colorsys.rgb_to_hsv(*srgb)[0]
+
+
+def person_look_colors(topology: "MeshTopology", k: int, opts: "RenderOptions") -> np.ndarray:
+    """Person k in the chosen look with that person's own hue: the look's shading and lightness stay, the hue turns
+    to the person's (person 1 keeps the look as it is: gnm_studio cyan, silky blue). Neutral parts (teeth, scleras,
+    pupils) keep their colors. flat_gray takes a light tint of the person's color; regions and normals stay as they
+    are (their colors already mean something)."""
+    import colorsys
+
+    base = topology.vertex_colors(opts).astype(np.float32)
+    if opts.color_mode in ("regions", "normals"):
+        return base
+    pal = PERSON_PALETTES[k % len(PERSON_PALETTES)]
+    if opts.color_mode == "flat_gray":
+        return (0.6 * base + 0.4 * np.array(pal["skin"], np.float32)).astype(np.float32)
+    if k == 0:
+        return base
+    target = _hue(pal["skin"])
+    out = base.copy()
+    uniq, inv = np.unique(base.round(5), axis=0, return_inverse=True)
+    for i, rgb in enumerate(uniq):
+        srgb = np.clip(rgb, 0, 1) ** (1 / 2.2)
+        h, sat, v = colorsys.rgb_to_hsv(*srgb)
+        if sat < 0.25:  # teeth, scleras, pupils, the dark mouth
+            continue
+        r, g, b = colorsys.hsv_to_rgb(target, sat, v)
+        out[inv.reshape(-1) == i] = np.array([r, g, b], np.float32) ** 2.2
+    return out
+
+
 def repeat_topology(topology: "MeshTopology", n: int) -> "MeshTopology":
     """n independent copies of a mesh in one topology (one draw call, one depth buffer)."""
     V = len(topology.template)
