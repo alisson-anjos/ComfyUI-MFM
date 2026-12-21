@@ -26,7 +26,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
 | `07_body_and_head_merge` | SAM 3D Body (MHR) body + GNM head as one mesh |
 | `08_wireframe_landmarks` | Google's 729-point face wireframe |
 | `09_vlm_pictures_and_key_frames` | Reference pictures + a few key frames batched for a VLM |
-| `10_vlm_auto_refine` | **Untested (experimental).** A VLM (Molmo-3 from [SuperSAM](https://github.com/alisson-anjos/SuperSAM)) fixes the mesh with the Face Editor's controls, then the editor shows its keys |
+| `10_vlm_auto_refine` | **Untested (experimental).** A VLM (Molmo-3 from [SuperSAM](https://github.com/alisson-anjos/SuperSAM)) fixes the mesh with the Face Editor's controls, then the editor shows its keys. Model: [download `supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/resolve/main/unified/supersam_molmo3_4b_int8_convrot.safetensors) (7.5 GB) into `models/checkpoints` |
 
 ## Install
 
@@ -185,6 +185,8 @@ The editor is a 3D view. The mesh is drawn over the video through the fit's own 
 - In the camera view a point moves on screen. Orbit first to move it in depth.
 - A point finds the smallest change of GNM's 383 expression parameters that takes it to the cursor. Points of related regions (mouth, jaw and tongue; brows and eyes) may follow, and the rest stay in place. A tongue tip pulled below the lip comes out of the mouth.
 - A pupil turns both eyes, the gaze; with Shift it turns one eye.
+- **drag moves** (View panel): `sliders` (default) solves the drag with the named controls, so the sliders move and stay easy to read and tweak (only the sliders of the dragged region change); `free values` uses any of the 383 parameters, the most exact.
+- **all points** shows GNM's 729 landmarks: every one of them can be dragged (the named points above win when two are close). **lines** draws the landmark wireframe. Both are off by default.
 
 **Left panel**
 - **Controls**: named sliders by group:
@@ -216,9 +218,11 @@ A vision-language model fixes the mesh by itself, with the Face Editor's control
 
 > **Untested.** The agent and the `10_vlm_auto_refine` workflow have not been validated end to end yet; expect rough edges and report what you find.
 
-- **Model**: Molmo-3 by default, from **SuperSAM Load Molmo-3 (VLM only)** in the [SuperSAM nodes](https://github.com/alisson-anjos/SuperSAM), with the checkpoint [`unified/supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors) in `models/checkpoints`. It watches the clip as a video to find the wrong spans, and it points: `align` finds the nose, chin, mouth corners or tongue in the video and pulls the mesh there (head pose first, then expression). Any VLM from **Load CLIP** (Qwen3.5...) also works in the `clip` input: it judges contact sheets and moves the sliders, without `align`.
+- **Model**: Molmo-3 by default, from **SuperSAM Load Molmo-3 (VLM only)** in the [SuperSAM nodes](https://github.com/alisson-anjos/SuperSAM), with the checkpoint [`unified/supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors) in `models/checkpoints`. To find the wrong spans it points to events in the real video, one at a time, the way it was trained (`Point to the tongue sticking out of the mouth.`, `Point to the closed eyes.`, `Point to the wide open mouth.`, answers with times), and the agent compares them with the mesh measured in 3D at those frames (mouth opening in mm, eyes, tongue in front of the lip); it also watches the overlay clip. It points again to fix: `align` finds the nose, chin, mouth corners or tongue in the video and pulls the mesh there (head pose first, then expression). Any VLM from **Load CLIP** (Qwen3.5...) also works in the `clip` input: it judges contact sheets and moves the sliders, without `align`.
 - **Face Tools** sets what the agent may change: `controls` (all, or a list such as `tongue_out, jaw_open`), `allow_head_pose`, the starting `edits` and `marked_frames`.
-- **Agent** `mode`: `auto` finds the wrong spans (cheap checks for a mesh away from the detected face, jumps, low fit confidence and open mouths, plus the model's own look) and fixes them; `marked` fixes only the marked frames; `scan` only finds and marks them. `prompt_template` (fields `{task} {span_start} {span_end} {frames} {frame} {state} {problems} {tools} {history}`), `task`, `max_steps`, `steps_per_span`, `max_spans`, `max_new_tokens` and the sampling settings are on the node.
+- **Agent** `mode`: `auto` finds the wrong spans (cheap checks for a mesh away from the detected face, jumps, low fit confidence and open mouths, plus the model's own look) and fixes them; `marked` fixes only the marked frames; `scan` only finds and marks them. `prompt_template` (fields `{task} {span_start} {span_end} {frames} {frame} {state} {problems} {measures} {tools} {history}`; `{measures}` is the mesh's mouth opening, eyes and tongue at that frame), `task`, `max_steps`, `steps_per_span`, `max_spans`, `max_new_tokens` and the sampling settings are on the node.
+- `align` solves with the named sliders first (the next turns see and tune them) and adds free values only when the sliders cannot reach the points.
+- `max_new_tokens` (default 768): a reply cut in the middle of its JSON is asked again once with twice as many. `thinking` turns on the thinking mode of CLIP models that have one (Qwen3.5...): slower, often more careful, and at least 4096 tokens are used. Molmo-3 has no thinking mode.
 - The node shows live what the model sees, its reply as it types and each action, with **Pause**, **Resume** and **Stop**. The `edits` output goes to the Face Editor's `edits` input.
 
 ### MFM Body (SAM 3D Body / MHR) + GNM Head (`MFM_BodyHeadMerge`)

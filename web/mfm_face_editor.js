@@ -9,7 +9,7 @@ import { createApp, reactive, ref, computed, watch, nextTick, toRefs } from "./v
 
 const NODE = "MFM_GNMFaceEditor";
 const REGION_COLORS = { mouth: "#ff5a7a", jaw: "#ffb04a", tongue: "#ff3df0", brows: "#5ad1ff", eyes: "#7dff8a",
-  cheeks: "#c9a7ff", nose: "#ffe95a", gaze: "#f2f2f2" };
+  cheeks: "#c9a7ff", nose: "#ffe95a", gaze: "#f2f2f2", other: "#9aa4b2" };
 const RAW_LABELS = { left_eye_region: "Subject's left eye region", right_eye_region: "Subject's right eye region",
   lower_face_region: "Lower face (mouth, jaw, cheeks, nose)", tongue: "Tongue", pupils: "Pupils" };
 const NEAR = 0.01, FAR = 50;
@@ -167,6 +167,7 @@ function styles() {
 .mfe input[type=range]{width:100%;accent-color:var(--accent)}
 .mfe .num{display:grid;grid-template-columns:1fr 70px;align-items:center;gap:6px;margin:3px 0}
 .mfe .num input{background:#23262c;border:1px solid var(--line);color:var(--text);border-radius:5px;padding:3px 5px;width:100%}
+.mfe select{background:#2a2d34;border:1px solid #3a3e47;color:var(--text);border-radius:6px;padding:3px 6px;font:inherit}
 .mfe .btn{background:#2a2d34;border:1px solid #3a3e47;color:var(--text);border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit;white-space:nowrap}
 .mfe .btn:hover{background:#343843}.mfe .btn.on{background:var(--accent);border-color:#4b8ff7;color:#fff}
 .mfe .btn.red{background:#4a2228;border-color:#6b2a37}
@@ -235,7 +236,7 @@ const TEMPLATE = `
           <span v-for="(col, r) in regionColors" :key="r" class="chip" :class="{off: !regions[r]}" @click="regions[r] = !regions[r]; redraw()"><i :style="{background: col}"></i>{{ r }}</span>
         </div>
         <div class="muted" style="margin-top:6px">Drag a point to move it. Pupils turn the eyes (Shift: one eye). Orbit and drag to move in depth.</div>
-        <div v-if="selected >= 0" class="muted" style="margin-top:6px">Selected: <b style="color:#fff">{{ handles[selected].name }}</b> ({{ handles[selected].region }})</div>
+        <div v-if="selected >= 0" class="muted" style="margin-top:6px">Selected: <b style="color:#fff">{{ nameOf(selected) }}</b> ({{ regionOf(selected) }})</div>
       </div>
     </template>
     <template v-else-if="tab === 'all'">
@@ -316,7 +317,13 @@ const TEMPLATE = `
         <label class="row"><input type="checkbox" v-model="view.showVideo"> video</label>
         <label class="row"><input type="checkbox" v-model="view.wire" @change="redraw"> wireframe</label>
         <label class="row"><input type="checkbox" v-model="view.showHandles" @change="redraw"> landmarks</label>
+        <label class="row" title="All 729 GNM landmarks: every one can be dragged"><input type="checkbox" v-model="view.dense" @change="redraw"> all points</label>
+        <label class="row" title="The GNM landmark wireframe"><input type="checkbox" v-model="view.lines" @change="redraw"> lines</label>
         <label class="row" title="See the teeth, the tongue and the eyeballs through the skin"><input type="checkbox" v-model="view.xray" @change="redraw"> x-ray</label>
+      </div>
+      <div class="row" title="Sliders: a drag moves the named controls (jaw_open, smile, ...), easy to read and to tweak. Free: a drag sets any of GNM's 383 expression values, the most exact.">
+        <span class="muted">drag moves</span>
+        <select v-model="view.dragMode"><option value="controls">sliders</option><option value="free">free values</option></select>
       </div>
     </div>
   </div>
@@ -393,7 +400,7 @@ async function openEditor(node, container, ctx) {
       const st = reactive({
         info, person, t: 0, keys: Array.isArray(data.keys) ? data.keys : [], marks: new Set(Array.isArray(data.marks) ? data.marks : []),
         status: "", playing: false, follow: true, linked, selected: -1, video: "", full: false, hot: false,
-        view: { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, meshAlpha: 0.85, videoOpacity: 1, showVideo: true, wire: false, showHandles: true, xray: false },
+        view: { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, meshAlpha: 0.85, videoOpacity: 1, showVideo: true, wire: false, showHandles: true, xray: false, dense: false, lines: false, dragMode: "controls" },
         tab: "controls", filter: "", identity: (data.identity && typeof data.identity === "object") ? data.identity : {},
         regions: Object.fromEntries(Object.keys(REGION_COLORS).map(k => [k, true])),
         tip: { show: false, x: 0, y: 0, text: "" },
@@ -464,7 +471,11 @@ async function openEditor(node, container, ctx) {
         u = (u - c.ctr[0]) * c.zoom + c.ctr[0] + c.panX + c.off[0]; v = (v - c.ctr[1]) * c.zoom + c.ctr[1] + c.panY + c.off[1];
         return [u, v, q];
       };
-      const handlePos = i => { const k = hv[i] * 3; return [verts[k], verts[k + 1], verts[k + 2]]; };
+      const lms = m.landmarks || [], lmEdges = m.landmark_edges || [], DENSE = m.dense || 10000;
+      const vertexOf = i => (i >= DENSE ? lms[i - DENSE].vertex : hv[i]);
+      const regionOf = i => (i >= DENSE ? lms[i - DENSE].region : handles[i].region);
+      const nameOf = i => (i >= DENSE ? `point ${i - DENSE}` : handles[i].name);
+      const handlePos = i => { const k = vertexOf(i) * 3; return [verts[k], verts[k + 1], verts[k + 2]]; };
 
       function layout() {
         const el = stage.value; if (!el) return;
@@ -486,9 +497,26 @@ async function openEditor(node, container, ctx) {
         vp.draw(cam(), { alpha: st.view.meshAlpha, wire: st.view.wire, xray: st.view.xray });
         const c = ov.value, g = c.getContext("2d"), k = c.width / (disp.w / disp.s);
         g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, c.width, c.height);
-        if (st.view.showHandles) {
+        if (st.view.lines || st.view.dense) {   // GNM's 729 landmarks and their wireframe
+          const cm = cam(), P = lms.map(p => project(cm, [verts[p.vertex * 3], verts[p.vertex * 3 + 1], verts[p.vertex * 3 + 2]]));
+          if (st.view.lines) {
+            g.lineWidth = 1; g.strokeStyle = "#ffffff99"; g.beginPath();
+            for (const [a, b] of lmEdges) { if (!P[a] || !P[b]) continue; g.moveTo(P[a][0] * k, P[a][1] * k); g.lineTo(P[b][0] * k, P[b][1] * k); }
+            g.stroke();
+          }
+          if (st.view.dense) {
+            P.forEach(([u, v], j) => {
+              const r = lms[j].region; if (r !== "other" && st.regions[r] === false) return;
+              const sel = st.selected === DENSE + j;
+              g.beginPath(); g.arc(u * k, v * k, sel ? 4.5 : 2.2, 0, Math.PI * 2);
+              g.fillStyle = REGION_COLORS[r] || "#fff"; g.fill();
+              if (sel) { g.strokeStyle = "#fff"; g.lineWidth = 2; g.stroke(); }
+            });
+          }
+        }
+        if (st.view.showHandles || st.view.dense) {
           const cm = cam();
-          handles.forEach((h, i) => {
+          if (st.view.showHandles) handles.forEach((h, i) => {
             if (!st.regions[h.region]) return;
             const [u, v] = project(cm, handlePos(i));
             g.beginPath(); g.arc(u * k, v * k, (i === st.selected ? 7 : 5) * (k > 1 ? 1 : 1), 0, Math.PI * 2);
@@ -531,7 +559,7 @@ async function openEditor(node, container, ctx) {
             if (kind === "solve") {
               const out = await post("solve", { ...body, keys: st.keys, identity: st.identity, mesh_view: false });
               const kk = st.keys[body.key_index];
-              if (kk) { kk.delta = out.delta || {}; if (out.joints && Object.keys(out.joints).length) kk.joints = out.joints; else delete kk.joints; }
+              if (kk) { kk.delta = out.delta || {}; kk.controls = out.controls || {}; if (out.joints && Object.keys(out.joints).length) kk.joints = out.joints; else delete kk.joints; }
               setVerts(out.verts);
             } else {
               const out = await post("verts", { t: st.t, keys: st.keys, identity: st.identity, video: info.has_video });
@@ -608,9 +636,12 @@ async function openEditor(node, container, ctx) {
       const vscale = () => { const el = stage.value; return el && el.offsetWidth ? el.getBoundingClientRect().width / el.offsetWidth : 1; };
       const stagePx = e => { const c = ov.value.getBoundingClientRect(), k = vscale(); return [(e.clientX - c.left) / k / dispScale, (e.clientY - c.top) / k / dispScale]; };
       function nearest(px, py) {
-        if (!verts || !st.view.showHandles) return -1;
+        if (!verts || !(st.view.showHandles || st.view.dense)) return -1;
         const cm = cam(); let best = -1, bd = (12 / dispScale) ** 2;
-        handles.forEach((h, i) => { if (!st.regions[h.region]) return; const [u, v] = project(cm, handlePos(i)); const d = (u - px) ** 2 + (v - py) ** 2; if (d < bd) { bd = d; best = i; } });
+        if (st.view.showHandles) handles.forEach((h, i) => { if (!st.regions[h.region]) return; const [u, v] = project(cm, handlePos(i)); const d = (u - px) ** 2 + (v - py) ** 2; if (d < bd) { bd = d; best = i; } });
+        if (best >= 0 || !st.view.dense) return best;   // the named handles win; then the nearest of the 729 points
+        bd = (7 / dispScale) ** 2;
+        lms.forEach((p, j) => { if (p.region !== "other" && st.regions[p.region] === false) return; const [u, v] = project(cm, handlePos(DENSE + j)); const d = (u - px) ** 2 + (v - py) ** 2; if (d < bd) { bd = d; best = DENSE + j; } });
         return best;
       }
       function onDown(e) {
@@ -656,19 +687,19 @@ async function openEditor(node, container, ctx) {
           const i = nearest(px, py);
           if (i >= 0) {
             const rr = root.value.getBoundingClientRect(), k = vscale();
-            Object.assign(st.tip, { show: true, x: (e.clientX - rr.left) / k + 12, y: (e.clientY - rr.top) / k + 12, text: `${handles[i].name} (${handles[i].region})` });
+            Object.assign(st.tip, { show: true, x: (e.clientX - rr.left) / k + 12, y: (e.clientY - rr.top) / k + 12, text: `${nameOf(i)} (${regionOf(i)})` });
           } else st.tip.show = false;
           return;
         }
         drag.screen = [px, py];
-        request("solve", { t: st.t, key_index: drag.ki, one_eye: drag.oneEye, drags: { [drag.i]: dragTarget(px, py) } });
+        request("solve", { t: st.t, key_index: drag.ki, one_eye: drag.oneEye, mode: st.view.dragMode, drags: { [drag.i]: dragTarget(px, py) } });
         redraw();
       }
       function onUp(e) {
         if (orbit) { orbit = null; return; }
         if (!drag) return;
         const d = drag; drag = null;
-        request("solve", { t: st.t, key_index: d.ki, one_eye: d.oneEye, drags: { [d.i]: dragTarget(...stagePx(e)) } });
+        request("solve", { t: st.t, key_index: d.ki, one_eye: d.oneEye, mode: st.view.dragMode, drags: { [d.i]: dragTarget(...stagePx(e)) } });
         const wait = () => (busy || pending ? setTimeout(wait, 50) : save()); wait();
       }
       function onTrack(e) { const r = track.value.getBoundingClientRect(); go(Math.round(((e.clientX - r.left) / r.width) * (info.frames - 1))); }
@@ -712,7 +743,7 @@ async function openEditor(node, container, ctx) {
         refresh();
       });
       watch(() => [st.view.zoom, st.view.panX, st.view.panY], redraw);
-      return { ...toRefs(st), root, stage, gl, ov, track, handles, exprGroups, jointGroups, rawGroups, shown, rawShown, rawActive,
+      return { ...toRefs(st), root, stage, gl, ov, track, handles, nameOf, regionOf, exprGroups, jointGroups, rawGroups, shown, rawShown, rawActive,
         shapeShown, setShape, resetShape, poseCtl, key, isCameraView, layerStyle,
         regionColors: REGION_COLORS, hasAgent: !!agentId(), info,
         switchPerson, pushUndo, undo, val, setCtl, addKey, deleteKey, changed, toggleMark, go, step, jumpKey, togglePlay, resetView, orbitTo,
@@ -812,5 +843,12 @@ app.registerExtension({
     // a session from an earlier run on this server opens straight away
     setTimeout(() => open(null), 300);
     node.size = [Math.max(node.size[0], 1100), Math.max(node.size[1], 860)];
+    // workflows saved before the 3D editor keep a tiny node: grow it when they load
+    const onConfigureSize = node.onConfigure;
+    node.onConfigure = function () {
+      const r = onConfigureSize?.apply(this, arguments);
+      if (this.size[0] < 900 || this.size[1] < 700) this.setSize([Math.max(this.size[0], 1100), Math.max(this.size[1], 860)]);
+      return r;
+    };
   },
 });

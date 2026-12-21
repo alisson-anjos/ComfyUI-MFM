@@ -21,25 +21,22 @@ import time
 
 import numpy as np
 
-DEFAULT_TEMPLATE = """You fix a 3D face mesh that was fitted to a video. The mesh (a smooth colored head) is drawn over the real person.
-Goal: the mesh must match the real face: head position, mouth, jaw, lips, tongue, eyes and brows.
+DEFAULT_TEMPLATE = """Image: left = the real video, right = a 3D face mesh drawn over the same video.
+Make the mesh match the real face: mouth, jaw, lips, tongue, eyes, brows and head position.
 {task}
-
-Current span: frames {span_start}-{span_end} of {frames} (looking at frame {frame}).
-Controls acting on this frame now: {state}
-Problems found here: {problems}
-
-Image: left = the real video, right = the mesh over the video (same zoom).
+Frame {frame} (span {span_start}-{span_end} of {frames}).
+Known problem: {problems}
+Mesh now: {measures}. Sliders set here: {state}
 
 Tools:
 {tools}
 
-Recent actions:
+Last actions:
 {history}
 
-Reply with ONE JSON object and nothing else, for example:
-{{"tool": "set", "args": {{"frame": {frame}, "controls": {{"tongue_out": 0.8}}}}, "why": "the tongue is out in the video"}}
-Use small steps and look at the result. When the mesh matches, use "next"."""
+Answer with one JSON object only:
+{{"tool": "set", "args": {{"frame": {frame}, "controls": {{"jaw_open": 0.6}}}}, "why": "the mouth is open in the video"}}
+Change a little, then look again. When the mesh matches the video, answer {{"tool": "next", "args": {{}}}}."""
 
 SCAN_PROMPT_VIDEO = (
     "This video shows a smooth colored 3D face mesh drawn over a real person. List the moments where the mesh does "
@@ -52,6 +49,14 @@ SCAN_PROMPT_SHEET = (
     "real person. Which tiles show the mesh NOT matching the real face (off the head, mouth or tongue different, "
     "eyes different)? Reply with a JSON list only, like [{{\"frame\": 40, \"problem\": \"mesh off the head\"}}], "
     "or [] if all match. {task}")
+
+# Molmo-3 is trained to point, also in videos (points with a time): ask it only about the real video, one event at a
+# time, and compare with what the mesh does at those times (measured in 3D, not asked).
+EVENTS = (
+    ("tongue", "Point to the tongue sticking out of the mouth.", "tongue out in the video, not on the mesh"),
+    ("eyes", "Point to the closed eyes.", "eyes closed in the video, open on the mesh"),
+    ("mouth", "Point to the wide open mouth.", "mouth wide open in the video, the mesh mouth is too closed"),
+)
 
 AGENTS: dict[str, dict] = {}  # node id -> {"stop": bool, "pause": bool}
 
@@ -110,7 +115,7 @@ class ClipVLM:
             text = self.clip.decode(ids)
         except _Stopped:
             text = ""
-        text = text.split("</think>")[-1]
+        text = text.split("</think>")[-1].strip()
         return {"text": text, "points": []}
 
 
@@ -125,7 +130,9 @@ def as_vlm(molmo3=None, clip=None, thinking=False):
 # --------------------------------------------------------------------------- protocol
 
 def parse_action(text: str) -> dict | None:
-    """The first JSON object with a "tool" in the reply (tolerates code fences and chatter)."""
+    """The first JSON object with a "tool" in the reply (tolerates code fences and chatter; a thinking block
+    before the answer is skipped)."""
+    text = text.split("</think>")[-1]
     for m in re.finditer(r"\{", text):
         depth = 0
         for j in range(m.start(), len(text)):
@@ -155,6 +162,13 @@ def parse_list(text: str) -> list:
         return out if isinstance(out, list) else []
     except json.JSONDecodeError:
         return []
+
+
+class _Fields(dict):
+    """Template fields; an unknown {name} in a user's template stays as written."""
+
+    def __missing__(self, k):
+        return "{" + k + "}"
 
 
 def tools_text(specs: list[dict]) -> str:
@@ -221,6 +235,8 @@ def find_spans(run: Run, vlm, tools, task: str, gen: dict, max_spans: int) -> li
              phase="find")
     T = tools.T
     spans: list[dict] = []
+    if getattr(vlm, "kind", "") == "molmo3" and hasattr(tools, "real_clip"):
+        spans += find_events(run, vlm, tools, gen)
     if getattr(vlm, "kind", "") == "molmo3":
         frames = tools.sample(list(range(T)), 32)
         clip = tools.clip(frames)
@@ -271,6 +287,43 @@ def find_spans(run: Run, vlm, tools, task: str, gen: dict, max_spans: int) -> li
     return [{k: v for k, v in s.items() if k != "rank"} for s in sorted(keep, key=lambda s: s["start"])]
 
 
+def find_events(run: Run, vlm, tools, gen: dict) -> list[dict]:
+    """Molmo-3 points to events in the real video; frames where the mesh disagrees become spans."""
+    T, fps = tools.T, max(1e-3, tools.s.fps)
+    frames = tools.sample(list(range(T)), 48)
+    clip = tools.real_clip(frames)
+    if clip is None:
+        return []
+    m = tools.mesh_measures()
+    wrong = {"tongue": m["tongue_out_mm"] <= 4, "eyes": m["eyes_open"] >= 0.35, "mouth": m["mouth_mm"] < 8}
+    out = []
+    for name, ask, problem in EVENTS:
+        if run.stopped():
+            break
+        run.event(phase="find", image=_data_url(clip["frames"][len(frames) // 2]), text=ask)
+        res = vlm.generate(ask, video=clip, should_stop=run.stopped, **{**gen, "max_new_tokens": max(256, gen.get("max_new_tokens", 0))})
+        times = sorted({float(p["time"]) for p in res.get("points", []) if "time" in p})
+        hits = sorted({int(round(tm * fps)) for tm in times})
+        bad = [f for f in hits if 0 <= f < T and wrong[name][f]]
+        run.note(f"Video: '{ask}' at frames {hits or 'none'}; mesh disagrees at {bad or 'none'}.", phase="find")
+        from .face_tools import to_ranges
+
+        for a, b in to_ranges(bad, gap=max(2, int(fps * 0.3))):
+            out.append({"start": max(0, a - 2), "end": min(T - 1, b + 2), "problem": problem, "rank": 0})
+    return out
+
+
+def generate_action(vlm, prompt, images, gen, run, on_text):
+    """One turn; a reply cut by the token limit (no closing brace) is asked again once with twice the tokens."""
+    out = vlm.generate(prompt, images=images, should_stop=run.stopped, on_text=on_text, **gen)
+    act = parse_action(out["text"])
+    if act is None and not run.stopped() and "{" in out["text"] and out["text"].count("{") > out["text"].count("}"):
+        out = vlm.generate(prompt, images=images, should_stop=run.stopped, on_text=on_text,
+                           **{**gen, "max_new_tokens": int(gen.get("max_new_tokens", 512)) * 2})
+        act = parse_action(out["text"])
+    return out, act
+
+
 def fix_span(run: Run, vlm, tools, span: dict, task: str, template: str, gen: dict, steps: int,
              pointer, budget: list[int]) -> None:
     a, b = span["start"], span["end"]
@@ -284,13 +337,13 @@ def fix_span(run: Run, vlm, tools, span: dict, task: str, template: str, gen: di
         run.wait_if_paused(tools)
         budget[0] -= 1
         view = tools.view(t)
-        prompt = template.format(task=task, span_start=a, span_end=b, frames=tools.T, frame=t,
-                                 state=tools.state_at(t) or "none", problems=span.get("problem") or "not given",
-                                 tools=tools_text(specs), history="\n".join(history[-6:]) or "none")
+        measures = tools.measures_text(t) if hasattr(tools, "measures_text") else "not measured"
+        prompt = template.format_map(_Fields(task=task, span_start=a, span_end=b, frames=tools.T, frame=t,
+                                             state=tools.state_at(t) or "none", problems=span.get("problem") or "not given",
+                                             measures=measures, tools=tools_text(specs),
+                                             history="\n".join(history[-6:]) or "none"))
         run.event(phase="fix", frame=t, span=[a, b], image=_data_url(view), text="")
-        out = vlm.generate(prompt, images=[view], should_stop=run.stopped,
-                           on_text=lambda s: run.event(phase="fix", frame=t, text=s), **gen)
-        act = parse_action(out["text"])
+        out, act = generate_action(vlm, prompt, [view], gen, run, lambda s: run.event(phase="fix", frame=t, text=s))
         if act is None:
             history.append(f'(reply was not one JSON tool call: "{out["text"][:80]}")')
             run.note(f"[{t}] unreadable reply", frame=t)

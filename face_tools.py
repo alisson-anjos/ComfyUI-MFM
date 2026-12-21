@@ -218,6 +218,51 @@ class FaceTools:
                 out.append({"frame": t, "score": round(score, 3), "reasons": reasons})
         return out
 
+    def mesh_measures(self) -> dict[str, np.ndarray]:
+        """Per frame, from the mesh in 3D (edits included): mouth opening (mm, lips apart beyond the closed head's
+        own distance between the two lip points), eye openness (0 closed .. 1 like the
+        clip's usual), tongue in front of the lower lip (mm, > 0: out)."""
+        names = [h["name"] for h in self.s.handles]
+        ix = {n: names.index(n) for n in ("upper lip mid", "lower lip mid", "tongue tip", "upper lid L", "lower lid L",
+                                          "upper lid R", "lower lid R") if n in names}
+        idx = [self.s.handles[i]["vertex"] for i in ix.values()]
+        pos = {n: j for j, n in enumerate(ix)}
+        T = self.T
+        mouth, eyes, tongue = np.zeros(T), np.zeros(T), np.zeros(T)
+        for t in range(T):
+            X = self.s.handle_world(t, idx, self.s.delta_at(self.keys, t), self.s.joints_at(self.keys, t))
+            g = lambda n: X[pos[n]] if n in pos else None
+            if g("upper lip mid") is not None and g("lower lip mid") is not None:
+                mouth[t] = 1000 * np.linalg.norm(g("upper lip mid") - g("lower lip mid"))
+            lids = [np.linalg.norm(g(f"upper lid {s_}") - g(f"lower lid {s_}")) for s_ in "LR"
+                    if g(f"upper lid {s_}") is not None and g(f"lower lid {s_}") is not None]
+            eyes[t] = float(np.mean(lids)) if lids else 0.0
+            if g("tongue tip") is not None and g("lower lip mid") is not None:
+                tongue[t] = 1000 * (g("lower lip mid")[2] - g("tongue tip")[2])  # camera z grows away from the camera
+        if "upper lip mid" in ix and "lower lip mid" in ix:  # the lip points sit on the lip edges: closed is not 0
+            nv = self.s.neutral
+            closed = 1000 * np.linalg.norm(nv[self.s.handles[ix["upper lip mid"]]["vertex"]]
+                                           - nv[self.s.handles[ix["lower lip mid"]]["vertex"]])
+            mouth = np.maximum(0.0, mouth - closed)
+        med = np.median(eyes[self.present]) if self.present.any() else np.median(eyes)
+        return {"mouth_mm": mouth, "eyes_open": eyes / max(1e-9, med), "tongue_out_mm": tongue}
+
+    def measures_text(self, t: int, m: dict | None = None) -> str:
+        m = m or self.mesh_measures()
+        tg = m["tongue_out_mm"][t]
+        return (f"mouth open {m['mouth_mm'][t]:.0f} mm, eyes {'closed' if m['eyes_open'][t] < 0.35 else 'open'}, "
+                f"tongue {'out' if tg > 4 else 'inside'}")
+
+    def real_clip(self, frames: list[int]) -> dict | None:
+        """The real video around the face (no mesh), for a model that sees time and points (Molmo-3)."""
+        if self.s.frames_full is None:
+            return None
+        boxes = np.array([self.face_box(t) for t in frames])
+        a, b = boxes[:, 0].min(), boxes[:, 1].min()
+        c, d = boxes[:, 2].max(), boxes[:, 3].max()
+        imgs = [_resize(np.ascontiguousarray(self.s.frames_full[t][b:d, a:c]), VIEW_SIZE) for t in frames]
+        return {"frames": np.stack(imgs), "timestamps": np.array(frames, np.float32) / max(1e-3, self.s.fps)}
+
     def sample(self, frames: list[int], n: int) -> list[int]:
         if len(frames) <= n:
             return list(frames)
@@ -371,8 +416,19 @@ class FaceTools:
         rigid = {i: q for i, q in drags.items() if self.s.handles[i]["region"] not in ("tongue",)}
         if self.pose and len(rigid) >= 2:
             moved = self._fit_pose(t, k, {i: (x / s, y / s) for i, (x, y) in rigid.items()})
-        k["delta"] = self.s.solve(t, self.keys, ki, drags)
-        msg = "Aligned the mesh to " + "; ".join(found) + "." + moved
+        # first with the named controls (readable, and the next turns can tune them); the free values only
+        # when the controls cannot reach the points
+        before = dict(k.get("controls") or {})
+        k["controls"] = self.s.solve(t, self.keys, ki, drags, mode="controls")["controls"]
+        idx = list(drags)
+        tgt = np.array([drags[i] for i in idx], np.float64) / s
+        err = float(np.linalg.norm(self._mesh_points(t)[idx] - tgt, axis=1).mean())
+        how = "controls " + json.dumps({n: v for n, v in k["controls"].items() if before.get(n) != v})
+        if err > 3.0:
+            k["delta"] = self.s.solve(t, self.keys, ki, drags)
+            err = float(np.linalg.norm(self._mesh_points(t)[idx] - tgt, axis=1).mean())
+            how += " + free values"
+        msg = "Aligned the mesh to " + "; ".join(found) + f" with {how} (mean error {err:.1f} px)." + moved
         if missing:
             msg += f" Not found: {', '.join(missing)}."
         return {"text": msg, "frame": t}

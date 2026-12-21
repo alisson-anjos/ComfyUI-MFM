@@ -220,8 +220,11 @@ class Session:
     extrinsics: np.ndarray | None = None  # (4, 4) world -> camera
     identity_edit: np.ndarray | None = None  # (I,) shape offset of the whole clip (from the edits)
     parts: np.ndarray | None = None  # (V,) uint8: 0 skin, 1 eyes, 2 teeth and gums, 3 tongue (the x-ray view)
+    landmarks: list = field(default_factory=list)  # GNM's 729 landmarks: {"vertex", "region"} (drag ids DENSE + j)
+    landmark_edges: list = field(default_factory=list)  # their wireframe, pairs of landmark indices
     lock: threading.Lock = field(default_factory=threading.Lock)
     _rigid: dict = field(default_factory=dict)
+    _ctl_regions: dict | None = None
     _base: dict = field(default_factory=dict)
 
     @property
@@ -344,7 +347,7 @@ class Session:
         return d
 
     def solve(self, t: int, keys: list[dict], key_index: int, drags: dict[int, tuple],
-              stiffness: float = 1.0) -> dict:
+              stiffness: float = 1.0, mode: str = "free") -> dict:
         """New delta of keys[key_index] so the dragged handles (preview px, or camera-space metres from the 3D view)
         reach their targets at frame t.
 
@@ -353,14 +356,45 @@ class Session:
         Points of related regions (mouth, jaw and tongue; brows and eyes) may follow a dragged point; the others stay
         where they are. GNM is linear in the expressions before skinning, so with the joints of this frame fixed a
         point moves by (its skinning rotation) @ basis . d: exact, not an approximation.
+
+        A drag id below DENSE is a named handle; DENSE + j is GNM landmark j (it joins the solve only while dragged).
+        mode "controls" moves the key's named sliders (jaw_open, smile, ...) instead of the free parameters, and
+        returns {"controls": {...}}.
         """
         E = self.basis.shape[0]
         key = keys[key_index]
+        hs = list(self.handles)
+        remap = {}
+        for i in sorted(drags):
+            if i >= DENSE and 0 <= i - DENSE < len(self.landmarks):
+                lm = self.landmarks[i - DENSE]
+                remap[i] = len(hs)
+                hs.append({"name": f"landmark {i - DENSE}", "region": lm["region"], "vertex": lm["vertex"]})
+        drags = {remap.get(i, i): v for i, v in drags.items() if i < len(self.handles) or i in remap}
+        ctl_names: list[str] = []
+        if mode == "controls":
+            # only the sliders that move the dragged part of the face; the others keep their values
+            dragged = {hs[i]["region"] for i in drags}
+            related_ = set().union(*(_COUPLED.get(r, {r}) for r in dragged)) if dragged else set()
+            reach = self.control_regions()
+            ctl_names = [n for n in self.directions if reach.get(n, set()) & (related_ | dragged)] \
+                if "other" not in dragged else list(self.directions)
+            cur = key.get("controls") or {}
+            fixed = {n: v for n, v in cur.items() if n in self.directions and n not in ctl_names}
+            from .face_controls import key_controls_delta
+
+            base_free = key_delta(key, E) + key_controls_delta({"controls": fixed}, self.directions, E)
+            D = np.stack([self.directions[n] for n in ctl_names]).astype(np.float64) if ctl_names else np.zeros((0, E))
+            c_prev = np.array([float(cur.get(n, 0.0)) for n in ctl_names])
         w = float(key_weight(key, np.array([t]))[0]) or 1.0
-        base = self.delta_at(keys, t, skip=key_index) + w * (key_full_delta(key, E, self.directions) - key_delta(key, E))
-        u_prev = (w * key_delta(key, E)).astype(np.float64)
+        if mode == "controls":  # u = the sliders' part of the offset; the key's free values stay in the base
+            base = self.delta_at(keys, t, skip=key_index) + w * base_free
+            u_prev = (w * (c_prev @ D)).astype(np.float64)
+        else:
+            base = self.delta_at(keys, t, skip=key_index) + w * (key_full_delta(key, E, self.directions) - key_delta(key, E))
+            u_prev = (w * key_delta(key, E)).astype(np.float64)
         s = self.preview_size[0] / self.size[0]
-        idx = [h["vertex"] for h in self.handles]
+        idx = [h["vertex"] for h in hs]
         joints = self.joints_at(keys, t)
         cur_delta = (base + u_prev).astype(np.float32)
         X0 = self.handle_world(t, idx, cur_delta, joints)  # camera space, at u = u_prev
@@ -386,9 +420,9 @@ class Session:
         face = max(1.0, float(np.ptp(cur[:, 0]) + np.ptp(cur[:, 1])) / 2)  # rough face size in px
         target = cur.copy()
         sigma = np.full(len(idx), 0.01 * face)  # other points: stay put
-        drags = {i: v for i, v in drags.items() if self.handles[i]["region"] != "gaze"}  # gaze: solve_gaze
-        related = set().union(*(_COUPLED.get(self.handles[i]["region"], {self.handles[i]["region"]}) for i in drags))
-        for i, h in enumerate(self.handles):
+        drags = {i: v for i, v in drags.items() if hs[i]["region"] != "gaze"}  # gaze: solve_gaze
+        related = set().union(*(_COUPLED.get(hs[i]["region"], {hs[i]["region"]}) for i in drags))
+        for i, h in enumerate(hs):
             if h["region"] in related:
                 sigma[i] = 0.25 * face  # may follow
             if h["region"] == "gaze":
@@ -403,14 +437,21 @@ class Session:
         ww = np.repeat(1.0 / sigma ** 2, 2)
         K = self.K.astype(np.float64)
         u = u_prev.copy()
+        if mode == "controls":
+            from .face_controls import control_specs
+
+            rng = {c["name"]: (c["min"], c["max"]) for c in control_specs()}
+            lo = np.array([rng.get(n, (-1e9, 1e9))[0] for n in ctl_names], np.float64)
+            hi = np.array([rng.get(n, (-1e9, 1e9))[1] for n in ctl_names], np.float64)
+            c = c_prev.astype(np.float64).copy()
         prior = 1.0 * stiffness
-        names = [h["name"] for h in self.handles]
+        names = [h["name"] for h in hs]
         # A tongue pulled down on screen comes out of the mouth: its tip goes in front of the lower lip.
         depth = None
         if "tongue tip" in names and "lower lip mid" in names and names.index("tongue tip") in drags \
                 and len(drags[names.index("tongue tip")]) == 2:
             depth = (names.index("tongue tip"), names.index("lower lip mid"))
-        for _ in range(5):
+        for _ in range(8 if mode == "controls" else 5):
             X = X0 + np.einsum("e,end->nd", u - u_prev, Bc)
             z = np.maximum(X[:, 2], 1e-4)
             p = np.stack([K[0, 0] * X[:, 0] / z + K[0, 2], K[1, 1] * X[:, 1] / z + K[1, 2]], 1)
@@ -435,12 +476,40 @@ class Session:
                     wts.append(np.array([1.0 / 0.002 ** 2]))
                     res.append(np.array([want - gap]))
             A_, w_, r_ = np.concatenate(rows), np.concatenate(wts), np.concatenate(res)
+            if mode == "controls":
+                # the same L2 prior on the expression change, in slider units: c' P c with P = p D D'
+                if not len(ctl_names):
+                    break
+                Ac = A_ @ D.T * w
+                # plus a pull of each slider to 0, so a drag uses few sliders (no cancelling pairs)
+                # (reweighted, about an L1 pull: sliders that grow pay less, so a few carry the drag)
+                pull = 0.3 + 2.0 * 0.05 / (np.abs(c) + 0.05)
+                P = prior * w * w * (D @ D.T + np.diag(pull * np.einsum("ce,ce->c", D, D)))
+                g = Ac.T @ (w_ * r_) - P @ c
+                c = np.clip(c + np.linalg.solve(Ac.T @ (w_[:, None] * Ac) + P + 1e-9 * np.eye(len(c)), g), lo, hi)
+                u = w * (c @ D)
+                continue
             # (A'WA + pI) du = A'Wr - pu, solved in the constraint space (Woodbury): m x m with m ~ 50, not E x E.
             g = A_.T @ (w_ * r_) - prior * u
             small = prior * np.diag(1.0 / w_) + A_ @ A_.T
             u = u + (g - A_.T @ np.linalg.solve(small, A_ @ g)) / prior
+        if mode == "controls":
+            new = {n: round(float(v), 3) for n, v in zip(ctl_names, c) if abs(v) > 0.02}
+            return {"controls": {**{n: round(float(v), 3) for n, v in fixed.items()}, **new}}
         new = (u / w).astype(np.float32)
         return {str(i): round(float(v), 5) for i, v in enumerate(new) if abs(v) > 1e-5}
+
+    def control_regions(self) -> dict[str, set]:
+        """Regions of the named handles each slider really moves (> 30% of its largest handle motion)."""
+        if getattr(self, "_ctl_regions", None) is None:
+            idx = [h["vertex"] for h in self.handles]
+            out = {}
+            for n, d in self.directions.items():
+                m = np.linalg.norm(np.einsum("e,end->nd", d, self.basis[:, idx]), axis=1)
+                top = float(m.max()) if len(m) else 0.0
+                out[n] = {h["region"] for h, x in zip(self.handles, m) if top and x > 0.3 * top} - {"gaze"}
+            self._ctl_regions = out
+        return self._ctl_regions
 
     def solve_gaze(self, t: int, keys: list[dict], key_index: int, drags: dict[int, tuple], both: bool = True) -> dict:
         """New joint offsets of keys[key_index] so a dragged pupil looks where it was dragged: the eye joints turn
@@ -494,6 +563,8 @@ _MOUTH = {"mouth", "jaw", "tongue", "cheeks"}
 _COUPLED = {"mouth": _MOUTH, "jaw": _MOUTH, "tongue": _MOUTH, "cheeks": _MOUTH, "brows": {"brows", "eyes"},
             "eyes": {"brows", "eyes"}, "nose": {"nose"}, "gaze": {"gaze"}}
 
+
+DENSE = 10000  # drag ids of GNM landmarks: DENSE + landmark index
 
 SESSIONS: dict[str, Session] = {}
 
@@ -570,6 +641,8 @@ def register_routes() -> None:
             "triangles": base64.b64encode(np.ascontiguousarray(s.triangles, dtype=np.uint32).tobytes()).decode(),
             "colors": base64.b64encode(srgb.tobytes()).decode(),
             "handle_vertices": [int(h["vertex"]) for h in s.handles],
+            "landmarks": [{"vertex": int(p["vertex"]), "region": p["region"]} for p in s.landmarks],
+            "landmark_edges": s.landmark_edges, "dense": DENSE,
             "parts": base64.b64encode(np.ascontiguousarray(s.parts if s.parts is not None else
                                                            np.zeros(s.posed.shape[1], np.uint8)).tobytes()).decode(),
             "K": np.asarray(s.K, np.float64).tolist(), "size": list(s.size), "vertices": int(s.posed.shape[1])})
@@ -605,8 +678,12 @@ def register_routes() -> None:
                 _identity(s, body)
                 t = int(body.get("t", 0))
                 ki = int(body["key_index"])
-                if any(s.handles[i]["region"] == "gaze" for i in drags):  # a pupil: the eye joints turn
+                if any(i < len(s.handles) and s.handles[i]["region"] == "gaze" for i in drags):  # a pupil: eye joints
                     keys[ki]["joints"] = s.solve_gaze(t, keys, ki, drags, both=not body.get("one_eye"))
+                elif body.get("mode") == "controls":  # the drag moves the named sliders
+                    ctl = s.solve(t, keys, ki, drags, float(body.get("stiffness", 1.0)), mode="controls")["controls"]
+                    named = {k: v for k, v in (keys[ki].get("controls") or {}).items() if k not in s.directions}
+                    keys[ki]["controls"] = {**named, **ctl}  # head pose sliders are not expression controls: kept
                 else:
                     keys[ki]["delta"] = s.solve(t, keys, ki, drags, float(body.get("stiffness", 1.0)))
                 if body.get("mesh_view", True):
@@ -615,6 +692,7 @@ def register_routes() -> None:
                     v = s.verts(t, s.delta_at(keys, t), s.pose_at(keys, t), s.joints_at(keys, t)).astype(np.float32)
                     out = {"t": t, "verts": base64.b64encode(np.ascontiguousarray(v).tobytes()).decode()}
                 out["delta"] = keys[ki].get("delta") or {}
+                out["controls"] = keys[ki].get("controls") or {}
                 out["joints"] = keys[ki].get("joints") or {}
                 return out
 

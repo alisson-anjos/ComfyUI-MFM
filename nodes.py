@@ -852,6 +852,7 @@ def _editor_session(npz: str, identity_mode: str, prior_std: float, prior_seed: 
         render_frame=lambda v, bg, w, h, fx: _render_one(v, bg, w, h, fx, opts, texture),
         directions=_control_directions(), centre_mask=_editor_centre_mask(),
     )
+    sess.landmarks, sess.landmark_edges = _editor_landmarks()
     topo = _topology()
     sess.triangles = np.asarray(topo.triangles, np.uint32)
     sess.vertex_colors = np.asarray(topo.vertex_colors(opts), np.float32)
@@ -914,6 +915,38 @@ def _editor_handles() -> list:
 
     topo = _topology()
     return editor.pick_handles(topo.template, topo.groups)
+
+
+def _editor_landmarks() -> tuple[list, list]:
+    """GNM v4's 729 landmarks as editor points: (vertex index, region of the nearest named handle) and the
+    landmark wireframe edges. Empty when the landmark model metadata is not downloaded yet."""
+    if "landmarks" in _BASIS:
+        return _BASIS["landmarks"]
+    out: tuple[list, list] = ([], [])
+    try:
+        root = _cache_root()
+        cache = Path(os.environ.get("GNM_CACHE_DIR") or root / "gnm_cache")
+        meta = cache / "prediction/v4_0/landmarks/head/edge_xxs/metadata.json"
+        tasks = json.loads(meta.read_text(encoding="utf-8"))["signatures"][0]["tasks"]
+        lm = next((t["landmarks"] for t in tasks if "landmarks" in t), {})
+        idx = [int(i) for i in lm.get("landmark_indices", [])]
+        edges = [[int(e["first"]), int(e["second"])] for e in lm.get("connectivity", [])]
+        if not edges and (root / "connectivity_729.npy").is_file():
+            edges = np.load(root / "connectivity_729.npy").astype(int).tolist()
+        if idx:
+            topo = _topology()
+            hs = [h for h in _editor_handles() if h["region"] != "gaze"]
+            hp = topo.template[[h["vertex"] for h in hs]]
+            pts = []
+            for v in idx:
+                d = np.linalg.norm(hp - topo.template[v], axis=1)
+                j = int(np.argmin(d))
+                pts.append({"vertex": v, "region": hs[j]["region"] if d[j] < 0.03 else "other"})
+            out = (pts, edges)
+    except Exception as e:
+        print(f"[MFM] Face Editor: no dense landmarks ({e})")
+    _BASIS["landmarks"] = out
+    return out
 
 
 def _control_directions() -> dict:
@@ -1025,11 +1058,11 @@ class MFM_VLMAgent:
                 "tools": ("MFM_AGENT_TOOLS",),
                 "mode": (["auto", "marked", "scan"], {"default": "auto", "tooltip": "auto: find the wrong spans, then fix them. marked: fix only the marked frames. scan: only find and mark the spans (review them in the editor)."}),
                 "task": ("STRING", {"default": "", "multiline": True, "tooltip": "Extra instructions, e.g. 'Only fix the tongue.'"}),
-                "prompt_template": ("STRING", {"default": DEFAULT_TEMPLATE, "multiline": True, "tooltip": "Prompt of each fix turn. Fields: {task} {span_start} {span_end} {frames} {frame} {state} {problems} {tools} {history}."}),
+                "prompt_template": ("STRING", {"default": DEFAULT_TEMPLATE, "multiline": True, "tooltip": "Prompt of each fix turn. Fields: {task} {span_start} {span_end} {frames} {frame} {state} {problems} {measures} (the mesh's mouth gap, eyes and tongue, measured in 3D) {tools} {history}."}),
                 "max_steps": ("INT", {"default": 40, "min": 1, "max": 1000, "tooltip": "Model turns in total (fix phase)."}),
                 "steps_per_span": ("INT", {"default": 6, "min": 1, "max": 50}),
                 "max_spans": ("INT", {"default": 12, "min": 1, "max": 200}),
-                "max_new_tokens": ("INT", {"default": 384, "min": 32, "max": 8192, "tooltip": "Longest reply per turn."}),
+                "max_new_tokens": ("INT", {"default": 768, "min": 32, "max": 16384, "tooltip": "Longest reply per turn. A reply cut in the middle of its JSON is asked again once with twice as many. With thinking on, at least 4096 are used (the thinking counts too)."}),
                 "temperature": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "top_p": ("FLOAT", {"default": 0.95, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "top_k": ("INT", {"default": 0, "min": 0, "max": 1000}),
@@ -1039,7 +1072,7 @@ class MFM_VLMAgent:
             "optional": {
                 "molmo3": ("MOLMO3_VLM", {"tooltip": "SuperSAM Load Molmo-3 (VLM only). Default model: sees video and points; enables the align tool."}),
                 "clip": ("CLIP", {"tooltip": "Or any vision-language model from Load CLIP (Qwen3.5...)."}),
-                "thinking": ("BOOLEAN", {"default": False, "tooltip": "CLIP models: think before answering (slower)."}),
+                "thinking": ("BOOLEAN", {"default": False, "tooltip": "Thinking mode of CLIP models that have one (Qwen3.5...): the model reasons before each answer. Slower, often more careful; max_new_tokens grows to at least 4096. Molmo-3 has no thinking mode."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -1052,6 +1085,8 @@ class MFM_VLMAgent:
         pointer = molmo3 if molmo3 is not None else None
         gen = dict(max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k,
                    repetition_penalty=repetition_penalty, seed=seed)
+        if thinking and molmo3 is None and clip is not None:
+            gen["max_new_tokens"] = max(int(max_new_tokens), 4096)
         send = None
         try:
             from server import PromptServer
