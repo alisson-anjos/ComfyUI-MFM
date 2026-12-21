@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from . import bake, body, headcut, mfm_render
+from .dialogue import MFM_DialogueGuard
 
 log = logging.getLogger("ComfyUI-MFM")
 
@@ -523,13 +524,13 @@ class MFM_GNMMeshOptions:
         d = mfm_render.RenderOptions()
         return {
             "required": {
-                "head_cut": (list(mfm_render.HEAD_CUTS), {"default": d.head_cut, "tooltip": "head: head without neck (the FaceMotion LoRA training look). head_and_neck: full GNM head mesh with neck. face_only: face mask + eyes + mouth only."}),
+                "head_cut": (list(mfm_render.HEAD_CUTS), {"default": d.head_cut, "tooltip": "head: head without neck for Face Motion V3 512. head_and_neck: full GNM head mesh with neck. face_only: face mask + eyes + mouth only."}),
                 "show_eyes": ("BOOLEAN", {"default": d.show_eyes, "tooltip": "Eyeballs: sclera, iris and pupil."}),
-                "show_eye_shells": ("BOOLEAN", {"default": d.show_eye_shells, "tooltip": "Transparent cornea/eye exterior shells (hidden in the training look; they cover the pupils)."}),
+                "show_eye_shells": ("BOOLEAN", {"default": d.show_eye_shells, "tooltip": "Transparent cornea/eye exterior shells (hidden by default because they cover the pupils)."}),
                 "show_mouth_interior": ("BOOLEAN", {"default": d.show_mouth_interior, "tooltip": "Teeth, gums, tongue and the inner mouth."}),
                 "show_ears": ("BOOLEAN", {"default": d.show_ears, "tooltip": "Ears."}),
-                "color_mode": (list(mfm_render.COLOR_MODES), {"default": d.color_mode, "tooltip": "silky_blue: the FaceMotion LoRA training look. regions: a distinct color per face region. normals: camera-space normal map (no lighting). flat_gray: neutral gray clay. gnm_studio: the saturated cyan of the Google GNM demo with soft studio light (the Face Motion v2 LoRA look)."}),
-                "shadows": ("BOOLEAN", {"default": d.shadows, "tooltip": "Cast shadows from the key light (on in the training look)."}),
+                "color_mode": (list(mfm_render.COLOR_MODES), {"default": d.color_mode, "tooltip": "For Face Motion V3 512, select gnm_studio for the same studio blue on every head. silky_blue uses the default blue material. regions colors each facial region. normals shows unlit camera-space normals. flat_gray gives a neutral clay finish."}),
+                "shadows": ("BOOLEAN", {"default": d.shadows, "tooltip": "Cast shadows from the key light (enabled by default)."}),
                 "supersample": ("INT", {"default": d.supersample, "min": 1, "max": 4, "tooltip": "Anti-aliasing samples per pixel side (3 = 9 samples). Higher is smoother and slower."}),
                 "renderer": (["gpu", "mitsuba_cpu"], {"default": "gpu", "tooltip": "gpu: PyTorch rasterizer on ComfyUI's GPU (fast, matches the original look). mitsuba_cpu: the original Mitsuba CPU renderer (slow; ignores every option above)."}),
             },
@@ -585,7 +586,7 @@ class MFM_GNMExtractVideo:
                 "tracking": (["balanced", "fast", "accurate"], {"default": "balanced", "tooltip": "Landmark ROI refinement passes per frame while tracking. accurate: 2 (Google default). balanced: 1, ~40% faster tracking, landmarks within ~0.1 px median. fast: 0."}),
             },
             "optional": {
-                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional: which mesh parts to draw and how (MFM GNM v4 Mesh Options). Default = FaceMotion training look."}),
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Defaults to silky_blue. For Face Motion V3 512, connect Mesh Options and select gnm_studio."}),
                 "expression_freedom": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 100.0, "step": 0.5, "tooltip": "Divides the expression prior weight. 1 = official. 10 lets the fit follow extreme expressions (grimaces, wide mouths) at the cost of a little more jitter."}),
                 "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1, "tooltip": "Scales the temporal vertex velocity/acceleration terms. 1 = official. 0.3-0.5 keeps fast changes (quick mouth/brow moves); higher = smoother."}),
             },
@@ -696,14 +697,13 @@ class MFM_GNMFaceEditor:
     CATEGORY = "MFM / FaceMotion"
     FUNCTION = "edit"
     OUTPUT_NODE = True  # the editor panel lives on the node: its Load runs only this node
-    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS")
-    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS", "MFM_PEOPLE")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params", "people")
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "mfm_params": ("MFM_PARAMS", {"tooltip": "From MFM GNM v4 Extract (or one person of the multi-person node)."}),
                 "edits": ("STRING", {"default": "{}", "multiline": True, "tooltip": "Written by the editor (button on the node). Clear to {} to remove every edit."}),
                 "identity_mode": (["original", "clean_prior"], {"default": "original", "tooltip": "Head shape of the output mesh, as in Identity Swap."}),
                 "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
@@ -711,74 +711,123 @@ class MFM_GNMFaceEditor:
                 "keep_models_loaded": ("BOOLEAN", {"default": True, "tooltip": "Keep the GNM worker warm between edits."}),
             },
             "optional": {
+                "mfm_params": ("MFM_PARAMS", {"tooltip": "One face from Extract or Split People. Connect this OR people."}),
                 "images": ("IMAGE", {"tooltip": "The original video: shown beside the mesh in the editor and used for mesh_overlay."}),
                 "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional: MFM GNM v4 Mesh Options (same look as the guide)."}),
+                "people": ("MFM_PEOPLE", {"tooltip": "Connect Mesh Picker here. Switch faces in the editor. Both image outputs include all faces."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
-    def edit(self, mfm_params, edits, identity_mode, prior_std, prior_seed, keep_models_loaded=True, images=None,
-             render_options=None, unique_id=None):
+    def edit(self, mfm_params=None, edits="{}", identity_mode="original", prior_std=0.8, prior_seed=42,
+             keep_models_loaded=True, images=None, render_options=None, unique_id=None, people=None):
         from . import editor
 
-        progress = _Progress()
-        npz = str(mfm_params["npz_path"])
-        sess, posed, frames, data = _editor_session(npz, identity_mode, prior_std, prior_seed, images, render_options,
-                                                    progress.sub(0.0, 0.3))
-        W, H = sess.size
-        opts, texture = _opts(render_options), _texture(render_options)
-        sess.edits_text = edits
-        if unique_id is not None:
-            editor.SESSIONS[str(unique_id)] = sess
-        ui = {"mfm_face_editor": [{"sid": f"{npz}|{identity_mode}|{prior_std}|{prior_seed}|{id(sess)}", "frames": int(len(posed))}]}
+        if (mfm_params is None) == (people is None):
+            raise ValueError("Connect either mfm_params for one face or people from Mesh Picker.")
+        group = people if people is not None else _group([mfm_params])
+        parts = _split_people(group) if people is not None else [mfm_params]
         try:
-            run = json.loads(edits or "{}").get("run", "full")
-        except (json.JSONDecodeError, AttributeError):
-            run = "full"
-        if run == "load":  # the panel's Load: the editor is ready, the clip is rendered on a normal run
-            progress(1.0)
-            blank = torch.zeros((1, 64, 64, 3))
-            return {"ui": ui, "result": (blank, blank, {"npz_path": npz})}
+            state = json.loads(edits or "{}")
+        except json.JSONDecodeError:
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        tracks = state.get("tracks") or {"1": state}
+        load = state.get("run") == "load"
+        active = max(1, min(len(parts), int(state.get("person", 1))))
+        sessions, updated, meshes = [], [], []
+        progress = _Progress()
+        options = render_options if render_options is not None else group.get("render_options")
+        for i, part in enumerate(parts):
+            step = progress.sub(.8*i/len(parts), .8*(i+1)/len(parts))
+            npz = str(part["npz_path"])
+            seed = int(prior_seed) + part.get("slot", i)
+            sess, posed, frames, data = _editor_session(
+                npz, identity_mode, prior_std, seed, images if not i else None, options, step.sub(0, .4))
+            if i:
+                if sess.size != sessions[0].size or len(posed) != len(meshes[0]):
+                    raise ValueError("People must have the same frame size and duration.")
+                sess.frames, sess.frames_full = sessions[0].frames, sessions[0].frames_full
+            if (options or {}).get("color_mode") == "per_person":
+                sess.vertex_colors = mfm_render.person_look_colors(
+                    _topology(), part.get("slot", i), _opts(options), per_person=True)
+            sess.edits_text = json.dumps(tracks.get(str(i+1), {}))
+            sess.person_count = len(parts)
+            sessions.append(sess)
+            if load:
+                updated.append(part)
+                meshes.append(posed)
+                continue
+            keys = editor.parse_edits(sess.edits_text)
+            ident = editor.parse_identity(sess.edits_text)
+            out_npz, verts = _edit_fit(npz, data, posed, keys, ident, identity_mode, prior_std, seed, step)
+            previous_pose = part.get("pose_keys", [])
+            if previous_pose and not any(k.get("pose") for k in keys):
+                verts = _apply_pose_keys(verts, previous_pose)
+                keys = previous_pose
+            updated.append({**part, "npz_path": out_npz, "pose_keys": keys,
+                            "identity_args": (identity_mode, prior_std, seed)})
+            meshes.append(verts)
+        if unique_id is not None:
+            sessions[0].other_faces = sessions[1:]
+            sessions[0].edits_text = edits
+            editor.SESSIONS[str(unique_id)] = sessions[0]
+        ui = {"mfm_face_editor": [{"sid": f"{sessions[0].npz}|{id(sessions[0])}", "frames": len(meshes[0])}]}
+        result = _group(updated)
+        if load:
+            mo = ov = torch.zeros((1, 64, 64, 3))
+        else:
+            if not keep_models_loaded:
+                _WORKER.stop()
+            background = sessions[0].frames_full
+            if people is not None:
+                mo, ov = _render_people(result, meshes, background, options)
+            else:
+                mo, ov = _render(meshes[0], updated[0]["npz_path"], _opts(options), background,
+                                 progress.sub(.8, 1), texture=_texture(options))
+                mo, ov = _uint8_to_tensor(mo), _uint8_to_tensor(mo if ov is None else ov)
+        progress(1.)
+        return {"ui": ui, "result": (mo, ov, updated[active-1], result)}
 
-        keys = editor.parse_edits(edits)
-        ident = editor.parse_identity(edits)
-        out_npz = npz
-        verts = posed
-        if keys or ident:
-            delta = editor.edits_delta(keys, len(posed), data["expression_pca"].shape[1], _control_directions())
-            stem = Path(npz).stem
-            sig = editor.edits_signature(keys + ([{"identity": ident}] if ident else []))
-            out_npz = str(Path(npz).with_name(f"{stem}_edit_{sig}.npz"))
-            if not Path(out_npz).exists():
-                from .face_controls import apply_joints, joints_at
 
-                edited = dict(data)
-                edited["expression_pca"] = (data["expression_pca"] + delta).astype(np.float32)
-                if any(k.get("joints") for k in keys):  # GNM's own joints: eyes, head, neck, root translation
-                    rots, trans = data["rotations"].astype(np.float32).copy(), data["translation"].astype(np.float32).copy()
-                    for t in range(len(rots)):
-                        rots[t], trans[t] = apply_joints(rots[t], trans[t], joints_at(keys, t, editor.key_weight))
-                    edited["rotations"], edited["translation"] = rots, trans
-                if ident:  # the clip's shape: the worker adds it to whichever identity it renders
-                    edited["identity_edit"] = editor.identity_vector(ident, data["identity"].shape[-1])
-                tmp = Path(out_npz).with_suffix(".tmp.npz")
-                np.savez_compressed(tmp, **edited)
-                os.replace(tmp, out_npz)
-            verts = _pose_vertices(out_npz, identity_mode, prior_std, prior_seed, 1.0, "", keep_models_loaded,
-                                   progress.sub(0.3, 0.6))
-            if any(k.get("pose") for k in keys):  # head pose offsets: rigid, after GNM
-                from .face_controls import apply_pose, pose_at
+def _edit_fit(npz, data, posed, keys, ident, identity_mode, prior_std, prior_seed, progress):
+    from . import editor
 
-                centre = _editor_centre_mask()
-                verts = np.stack([apply_pose(verts[t], pose_at(keys, t, editor.key_weight), centre)
-                                  for t in range(len(verts))])
-        elif not keep_models_loaded:
-            _WORKER.stop()
-        mo, ov = _render(verts, npz, opts, frames, progress.sub(0.6, 1.0), texture=texture)
-        progress(1.0)
-        if ov is None:
-            ov = mo
-        return {"ui": ui, "result": (_uint8_to_tensor(mo), _uint8_to_tensor(ov), {"npz_path": out_npz})}
+    out_npz = npz
+    verts = posed
+    if keys or ident:
+        delta = editor.edits_delta(keys, len(posed), data["expression_pca"].shape[1], _control_directions())
+        stem = Path(npz).stem
+        sig = editor.edits_signature(keys + ([{"identity": ident}] if ident else []))
+        out_npz = str(Path(npz).with_name(f"{stem}_edit_{sig}.npz"))
+        if not Path(out_npz).exists():
+            from .face_controls import apply_joints, joints_at
+
+            edited = dict(data)
+            edited["expression_pca"] = (data["expression_pca"] + delta).astype(np.float32)
+            if any(k.get("joints") for k in keys):  # GNM's own joints: eyes, head, neck, root translation
+                rots, trans = data["rotations"].astype(np.float32).copy(), data["translation"].astype(np.float32).copy()
+                for t in range(len(rots)):
+                    rots[t], trans[t] = apply_joints(rots[t], trans[t], joints_at(keys, t, editor.key_weight))
+                edited["rotations"], edited["translation"] = rots, trans
+            if ident:  # the clip's shape: the worker adds it to whichever identity it renders
+                edited["identity_edit"] = editor.identity_vector(ident, data["identity"].shape[-1])
+            tmp = Path(out_npz).with_suffix(".tmp.npz")
+            np.savez_compressed(tmp, **edited)
+            os.replace(tmp, out_npz)
+        verts = _pose_vertices(out_npz, identity_mode, prior_std, prior_seed, 1.0, "", True,
+                               progress.sub(0.3, 0.6))
+    return out_npz, _apply_pose_keys(verts, keys)
+
+
+def _apply_pose_keys(verts, keys):
+    if not any(k.get("pose") for k in keys):
+        return verts
+    from . import editor
+    from .face_controls import apply_pose, pose_at
+    centre = _editor_centre_mask()
+    return np.stack([apply_pose(v, pose_at(keys, t, editor.key_weight), centre) for t, v in enumerate(verts)])
 
 
 _BASIS: dict = {}
@@ -1531,7 +1580,7 @@ def _hide_absent(verts: np.ndarray, npz: str | Path) -> np.ndarray:
 
 
 class MFM_GNMExtractMultiPerson:
-    """Several people in one video: one color-coded mesh per person (blue, red, green, gold, left to right)."""
+    """Track multiple people and render their head meshes together using Mesh Options."""
 
     CATEGORY = "MFM / FaceMotion"
     FUNCTION = "extract"
@@ -1552,7 +1601,7 @@ class MFM_GNMExtractMultiPerson:
                 "keep_models_loaded": ("BOOLEAN", {"default": False}),
             },
             "optional": {
-                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Which mesh parts to draw and how. Every person is drawn in its color_mode (gnm_studio = the Face Motion v2 look)."}),
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Connect Mesh Options to set the style for all heads. For Face Motion V3 512, use gnm_studio even with multiple people."}),
                 "expression_freedom": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 100.0, "step": 0.5}),
                 "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1}),
                 "person_1_mask": ("MASK", {"tooltip": "Optional: where person 1 is on each frame (e.g. Super SAM Segment with person 1's picture as reference_image, then Super SAM Video Track). Picks whose face gets mesh 1, follows them through exits and cuts, and hides the mesh on frames where the mask is empty. With masks, the number of people = the number of masks."}),
@@ -1572,7 +1621,7 @@ class MFM_GNMExtractMultiPerson:
                 frames_work=None, progress=None):
         """`person_masks` (Python callers, e.g. the Mesh Picker): up to 4 masks instead of person_1/2_mask.
         `person_colors`: each person in its own palette (blue, red, green, gold) instead of the color_mode.
-        `person_hues`: each person in the color_mode's look, turned to that person's hue (person 1 keeps the look)."""
+        `person_hues`: tint silky_blue or flat_gray by person. Studio blue stays uniform."""
         progress = progress or _Progress()
         T, H, W = images.shape[:3]
         W_s, H_s = _work_size(W, H, max_width)
@@ -1596,23 +1645,137 @@ class MFM_GNMExtractMultiPerson:
         d = np.load(paths[0])
         fx = float(d["intrinsics"][0, 0])
         opts = _opts(render_options)
-        topo1 = _topology()
-        mm = _comfy_mm()
-        dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        topo = mfm_render.repeat_topology(topo1, len(paths))
-        if person_colors:  # person k in palette k: the mesh tells which person is <Picture k>
-            vcol = np.concatenate([mfm_render.person_vertex_colors(topo1, k) for k in range(len(paths))], axis=0)
-        elif person_hues:  # the look, one hue per person (gnm_studio: cyan, then red...)
-            vcol = np.concatenate([mfm_render.person_look_colors(topo1, k, opts) for k in range(len(paths))], axis=0)
-        else:  # every person in the Mesh Options color_mode (gnm_studio for Face Motion v2)
-            vcol = np.tile(topo1.vertex_colors(opts), (len(paths), 1))
-        r = mfm_render.GNMRenderer(topo, opts, dev, vertex_colors=vcol)
-        allv = torch.from_numpy(np.concatenate(verts, axis=1))
-        mo, ov = r.render(allv, fx, W_s, H_s, torch.from_numpy(frames_work))
+        mo, ov = _draw_people(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues)
         progress(1.0)
         people = {"npz_paths": [str(p) for p in paths], "colors": [mfm_render.PERSON_PALETTES[k % 4]["name"] for k in range(len(paths))],
                   "present": [np.load(p)["present"].astype(bool).tolist() if "present" in np.load(p).files else None for p in paths]}
+        if opts.color_mode == "gnm_studio" and not person_colors:
+            people["colors"] = ["blue"] * len(paths)
+            person_hues = False
+        people.update(frame_count=T_out, person_colors=person_colors, person_hues=person_hues,
+                      when_lost=when_lost, render_options=render_options,
+                      identity_args=[(identity_mode, prior_std, prior_seed + i) for i in range(len(paths))])
         return (_uint8_to_tensor(mo[:T_out]), _uint8_to_tensor(ov[:T_out]), people, len(paths))
+
+
+def _draw_people(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues):
+    topo1 = _topology()
+    mm = _comfy_mm()
+    dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    topo = mfm_render.repeat_topology(topo1, len(verts))
+    if person_colors:
+        opts = dataclasses.replace(opts, color_mode="gnm_studio")
+        vcol = np.concatenate([mfm_render.person_look_colors(topo1, k, opts, per_person=True)
+                               for k in range(len(verts))], axis=0)
+    elif opts.color_mode == "gnm_studio":
+        vcol = None
+    elif person_hues:  # one hue per person for silky_blue and flat_gray
+        vcol = np.concatenate([mfm_render.person_look_colors(topo1, k, opts) for k in range(len(verts))], axis=0)
+    else:  # every person in the Mesh Options color_mode (gnm_studio for Face Motion V3 512)
+        vcol = np.tile(topo1.vertex_colors(opts), (len(verts), 1))
+    r = mfm_render.GNMRenderer(topo, opts, dev, vertex_colors=vcol)
+    allv = torch.from_numpy(np.concatenate(verts, axis=1))
+    mo, ov = r.render(allv, fx, W_s, H_s, torch.from_numpy(frames_work) if frames_work is not None else None)
+    return mo, ov if ov is not None else mo
+
+
+def _split_people(group):
+    paths = group.get("npz_paths", [])
+    if not 1 <= len(paths) <= 4:
+        raise ValueError("Run Mesh Picker or Multi-Person Extract to fit one to four faces first.")
+    shared = {k: group[k] for k in ("frame_count", "person_colors", "person_hues", "when_lost", "render_options")
+              if k in group}
+    parts = []
+    for i, path in enumerate(paths):
+        part = dict(shared, npz_path=path, slot=i)
+        for key in ("present", "colors", "pose_keys", "identity_args"):
+            if group.get(key) and i < len(group[key]):
+                part[key] = group[key][i]
+        parts.append(part)
+    return parts
+
+
+def _group(parts):
+    first = parts[0]
+    group = {k: first[k] for k in ("frame_count", "person_colors", "person_hues", "when_lost", "render_options")
+             if k in first}
+    group.update(npz_paths=[str(p["npz_path"]) for p in parts],
+                 colors=[p.get("colors", mfm_render.PERSON_PALETTES[i]["name"]) for i, p in enumerate(parts)],
+                 present=[p.get("present") for p in parts], pose_keys=[p.get("pose_keys", []) for p in parts],
+                 identity_args=[p.get("identity_args", ("original", .8, 42+i)) for i, p in enumerate(parts)])
+    return group
+
+
+def _render_people(group, meshes, background, options):
+    paths = group["npz_paths"]
+    with np.load(paths[0]) as data:
+        w, h = map(int, data["size"])
+        fx = float(data["intrinsics"][0, 0])
+    count = group.get("frame_count", len(meshes[0]))
+    if group.get("when_lost", "hide") == "hide":
+        meshes = [_hide_absent(v, p) for v, p in zip(meshes, paths)]
+    opts = _opts(options)
+    if (options or {}).get("color_mode") == "per_person":
+        group.update(colors=[mfm_render.PERSON_PALETTES[i]["name"] for i in range(len(paths))],
+                     person_colors=True, person_hues=False, render_options=options)
+    elif opts.color_mode == "gnm_studio":
+        group.update(colors=["blue"] * len(paths), person_colors=False, person_hues=False, render_options=options)
+    mo, ov = _draw_people([v[:count] for v in meshes], fx, w, h,
+                          None if background is None else background[:count], opts,
+                          group.get("person_colors", True), group.get("person_hues", False))
+    return _uint8_to_tensor(mo), _uint8_to_tensor(ov)
+
+
+class MFM_SplitPeople:
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "split"
+    RETURN_TYPES = ("MFM_PARAMS",) * 4
+    RETURN_NAMES = ("person_1", "person_2", "person_3", "person_4")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"people": ("MFM_PEOPLE",)}}
+
+    def split(self, people):
+        parts = _split_people(people)
+        return tuple(parts + [None] * (4 - len(parts)))
+
+
+class MFM_MergePeople:
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "merge"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PEOPLE", "INT")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "people", "people_count")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"person_1": ("MFM_PARAMS",), "person_2": ("MFM_PARAMS",)},
+                "optional": {"person_3": ("MFM_PARAMS",), "person_4": ("MFM_PARAMS",),
+                             "images": ("IMAGE",), "render_options": ("MFM_RENDER_OPTS",)}}
+
+    def merge(self, person_1, person_2, person_3=None, person_4=None, images=None, render_options=None):
+        if not person_1 or not person_2 or (person_4 and not person_3):
+            raise ValueError("Connect at least two fitted faces in order.")
+        parts = [p for p in (person_1, person_2, person_3, person_4) if p]
+        group = _group(parts)
+        meshes = []
+        for i, part in enumerate(parts):
+            path = str(part["npz_path"])
+            with np.load(path) as data:
+                signature = (tuple(data["size"]), len(data["expression_pca"]), float(data["fps"][0]),
+                             part.get("frame_count", len(data["expression_pca"])))
+                if not i:
+                    expected, camera = signature, data["intrinsics"].copy()
+                elif signature != expected or not np.allclose(data["intrinsics"], camera):
+                    raise ValueError("Merge faces from the same clip, camera, frame size and frame rate.")
+            verts = _pose_vertices(path, *group["identity_args"][i], 1., "", True, None)
+            meshes.append(_apply_pose_keys(verts, group["pose_keys"][i]))
+        if images is not None and len(images) != expected[-1]:
+            raise ValueError("Connect the original video with the same frame count.")
+        background = _tensor_to_uint8(images, expected[0]) if images is not None else None
+        options = render_options if render_options is not None else group.get("render_options")
+        mo, ov = _render_people(group, meshes, background, options)
+        return mo, ov, group, len(parts)
 
 
 class MFM_KeyFrames:
@@ -1673,8 +1836,8 @@ class MFM_ReferencePictures:
     @classmethod
     def INPUT_TYPES(cls):
         return {
-            "required": {"picture_1": ("IMAGE", {"tooltip": "<Picture 1> = the LEFT person in the guide video (blue mesh)."})},
-            "optional": {"picture_2": ("IMAGE", {"tooltip": "<Picture 2> = the RIGHT person (red mesh). Leave empty for one person."}),
+            "required": {"picture_1": ("IMAGE", {"tooltip": "Reference for person 1. Match the first Picker selection or identify the subject by starting position in the prompt."})},
+            "optional": {"picture_2": ("IMAGE", {"tooltip": "Reference for person 2. Match the second Picker selection. Leave empty for one person."}),
                          "key_frames": ("IMAGE", {"tooltip": "Optional key frames (MFM Key Frames) appended after the pictures in pictures_and_key_frames."})},
         }
 
@@ -1698,6 +1861,9 @@ class MFM_ReferencePictures:
 
 
 NODE_CLASS_MAPPINGS = {
+    "MFM_DialogueGuard": MFM_DialogueGuard,
+    "MFM_SplitPeople": MFM_SplitPeople,
+    "MFM_MergePeople": MFM_MergePeople,
     "MFM_GNMExtractVideo": MFM_GNMExtractVideo,
     "MFM_GNMIdentitySwap": MFM_GNMIdentitySwap,
     "MFM_GNMLandmarks2D": MFM_GNMLandmarks2D,
@@ -1716,6 +1882,9 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "MFM_DialogueGuard": "MFM H3 Dialogue Guard",
+    "MFM_SplitPeople": "MFM Split People",
+    "MFM_MergePeople": "MFM Merge People",
     "MFM_GNMExtractVideo": "MFM GNM v4 Extract (Video → Mesh + Params)",
     "MFM_GNMIdentitySwap": "MFM GNM v4 Identity Swap / Re-Render",
     "MFM_GNMLandmarks2D": "MFM GNM v4 Wireframe Landmarks 2D",
@@ -1725,7 +1894,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MFM_HeadCutoutOverlay": "MFM Head Cutout + Mesh Overlay (head swap guide)",
     "MFM_GNMBakeTexture": "MFM GNM v4 Bake Face Texture (textured mesh)",
     "MFM_BodyHeadMerge": "MFM Body (SAM 3D Body / MHR) + GNM Head",
-    "MFM_GNMExtractMultiPerson": "MFM GNM v4 Extract Multi-Person (color-coded meshes)",
+    "MFM_GNMExtractMultiPerson": "MFM GNM v4 Extract Multi-Person (head meshes)",
     "MFM_ReferencePictures": "MFM Reference Pictures (1-2, for the VLM)",
     "MFM_KeyFrames": "MFM Key Frames (for the VLM)",
     "MFM_GNMFaceEditor": "MFM Face Editor (3D, every GNM parameter)",

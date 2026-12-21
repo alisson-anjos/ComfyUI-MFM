@@ -513,14 +513,18 @@ def register_routes() -> None:
         s = SESSIONS.get(request.match_info["nid"])
         if s is None:
             raise web.HTTPNotFound(text="Run the workflow once (Queue) so the editor has the fit and the video.")
-        return s
+        faces = [s, *getattr(s, "other_faces", [])]
+        requested = request.query.get("person", "1")
+        if requested not in {str(i + 1) for i in range(len(faces))}:
+            raise web.HTTPBadRequest(text="Unknown face. Reload the editor.")
+        return faces[int(requested) - 1]
 
     @routes.get("/mfm/editor/{nid}/info")
     async def info(request):
         s = _session(request)
         pw, ph = s.preview_size
         return web.json_response({"frames": s.T, "fps": s.fps, "width": pw, "height": ph,
-                                  "has_video": s.frames is not None,
+                                  "has_video": s.frames is not None, "people": getattr(s, "person_count", 1),
                                   "controls": control_specs(),
                                   "exact": s.exact,
                                   "expression_names": list(s.gnm.expression_names) if s.gnm is not None else
@@ -558,7 +562,11 @@ def register_routes() -> None:
         s = _session(request)
         col = s.vertex_colors if s.vertex_colors is not None else np.full((s.posed.shape[1], 3), 0.6, np.float32)
         srgb = (np.clip(col, 0, 1) ** (1 / 2.2) * 255).round().astype(np.uint8)
+        other_colors = [base64.b64encode((np.clip(face.vertex_colors, 0, 1) ** (1 / 2.2) * 255)
+                                         .round().astype(np.uint8).tobytes()).decode()
+                        for face in getattr(s, "other_faces", [])]
         return web.json_response({
+            "other_colors": other_colors,
             "triangles": base64.b64encode(np.ascontiguousarray(s.triangles, dtype=np.uint32).tobytes()).decode(),
             "colors": base64.b64encode(srgb.tobytes()).decode(),
             "handle_vertices": [int(h["vertex"]) for h in s.handles],

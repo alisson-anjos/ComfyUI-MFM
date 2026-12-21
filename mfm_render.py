@@ -121,6 +121,8 @@ class RenderOptions:
         if not data:
             return cls()
         known = {f for f in cls.__dataclass_fields__}
+        if data.get("color_mode") == "per_person":
+            data = {**data, "color_mode": "gnm_studio"}
         return cls(**{k: v for k, v in data.items() if k in known})
 
     def key(self) -> str:
@@ -226,15 +228,15 @@ def _hue(rgb) -> float:
     return colorsys.rgb_to_hsv(*srgb)[0]
 
 
-def person_look_colors(topology: "MeshTopology", k: int, opts: "RenderOptions") -> np.ndarray:
+def person_look_colors(topology: "MeshTopology", k: int, opts: "RenderOptions", *, per_person=False) -> np.ndarray:
     """Person k in the chosen look with that person's own hue: the look's shading and lightness stay, the hue turns
-    to the person's (person 1 keeps the look as it is: gnm_studio cyan, silky blue). Neutral parts (teeth, scleras,
-    pupils) keep their colors. flat_gray takes a light tint of the person's color; regions and normals stay as they
+    to the person's (person 1 keeps the original look). Neutral parts (teeth, scleras,
+    pupils) keep their colors. flat_gray takes a light tint of the person's color; gnm_studio, regions and normals stay as they
     are (their colors already mean something)."""
     import colorsys
 
     base = topology.vertex_colors(opts).astype(np.float32)
-    if opts.color_mode in ("regions", "normals"):
+    if opts.color_mode in ("regions", "normals") or (opts.color_mode == "gnm_studio" and not per_person):
         return base
     pal = PERSON_PALETTES[k % len(PERSON_PALETTES)]
     if opts.color_mode == "flat_gray":
@@ -393,7 +395,8 @@ class GNMRenderer:
         self.ambient = 0.0
         if vertex_colors is not None:
             self.vcol = torch.as_tensor(np.asarray(vertex_colors, np.float32), device=device)
-            self.ambient = 0.085
+            if opts.color_mode != "gnm_studio":
+                self.ambient = 0.085
         if texture is not None:
             if topology.triangle_uvs is None:
                 raise RuntimeError("MFM: topology.npz has no UVs; run any GNM node once to refresh it.")

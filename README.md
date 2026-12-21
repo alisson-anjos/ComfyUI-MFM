@@ -59,7 +59,7 @@ Tracks the face in a video `IMAGE` batch, fits the GNM v4 head and renders it.
 Chooses what every render shows. Without it you get the default silky-blue look.
 - Head cut: `head`, `head_and_neck`, `face_only` or `jaw`.
 - Toggles: eyes, eye shells, mouth interior, ears, cast shadows.
-- `color_mode`: `silky_blue`, `regions`, `normals` or `flat_gray`.
+- For **Face Motion V3 512**, set `color_mode` to `gnm_studio` for every subject. Mesh Picker overrides Mesh Options, so select it there when using the picker. Other Mesh Options modes include `silky_blue` (default), `regions`, `normals` and `flat_gray`.
 - Supersampling, and the `gpu` or legacy `mitsuba_cpu` renderer.
 - Optional `texture` input, from Bake Face Texture.
 
@@ -108,7 +108,7 @@ Draws the mesh over the head(s) of the original video. It handles several people
 
 ### MFM Mesh Picker (`MFM_MeshPicker`, Super SAM, two people)
 
-The multi-person extractor with manual picking, in one node, with a panel built like the BFS Video Segment Picker. Up to two people: person 1 = **blue** mesh = `<Picture 1>`, person 2 = **red** = `<Picture 2>`.
+The multi-person extractor with manual picking, in one node, with a panel built like the BFS Video Segment Picker. Up to two people: person 1 = `<Picture 1>`, person 2 = `<Picture 2>`. Blue and red identify the tracking masks. In `gnm_studio` both rendered faces are blue.
 
 The node loads its model itself (`sam_model`, from `models/checkpoints`, kept loaded between runs); no loader node is needed:
 - **SAM 3.1** (default, [`sam3.1_multiplex_fp16.safetensors`](https://huggingface.co/Comfy-Org/sam3.1/blob/main/checkpoints/sam3.1_multiplex_fp16.safetensors), 1.7 GB): ComfyUI's own SAM 3.1 finds the people from the text `prompt`, segments and tracks them. Works with ComfyUI alone, no other node pack.
@@ -118,14 +118,21 @@ The node loads its model itself (`sam_model`, from `models/checkpoints`, kept lo
 - Tracks are cached in memory and on disk (inside the MFM cache, which stays under `MFM_CACHE_MAX_GB`, 2 GB by default, oldest first). Running the workflow again, even after a ComfyUI restart, does not segment or track again unless the picks change.
 
 1. Press **▶ Load frames** (runs only this node). The strip of frames and the whole-video scrubber fill in.
-2. Choose person 1 or 2 at the top, click a frame, then click that person. The model outlines what it finds (`prompt`, default `person`): hover one to see it, click to pick it (click again to unpick). **📍 Points** makes an object from keep / exclude points (SAM 3.1) for anyone it missed.
-3. Press **↔ Track people**. Each pick is tracked with SAM 3.1's memory tracker forward and backward until halfway to that person's next pick, so people may enter and leave at any time.
+2. Choose person 1 or 2 at the top, click a frame, then click that person. The model outlines what it finds (`prompt`, default `person`): hover one to see it, click to pick it (click again, or × on its chip, to unpick; ✕ on a person clears all their picks). **All** / **None** give every object of the frame to the active person or unpick them there. The tools of the BFS Segment Picker fix a pick:
+   - **📍 Points**: an object from keep / exclude points (SAM 3.1) for anyone the model missed.
+   - **🔎 Find**: an object found by text on this frame (e.g. *the man on the left*).
+   - **🖌 Brush**: paint into the mask (hair, a hat). Starting on a picked object it grows that object (shift erases from it; ↺ on its chip undoes the edits); elsewhere it makes a new object.
+   - **➖ Remove** (points) and **🧽 Eraser** (paint): an object cut out of the person's mask.
+3. Choose how to apply and press **↔ Apply tracking**. Picks are tracked with SAM 3.1's memory tracker; the last applied masks are kept per person (in memory and in the size-capped cache), so a fix only redoes what it has to:
+   - **Fill only empty masks** (default): keeps every mask already there; new or changed picks replace their frame and are tracked into the empty frames next to them (the lost stretches).
+   - **Only this frame**: the open frame only. **From this frame onward**: tracked again from the open frame, earlier frames kept. **From earliest picked frame**: tracked again from the first pick on.
+   - **Recompute all frames**: each pick tracked forward and backward until halfway to that person's next pick, so people may enter and leave at any time.
    - The strip marks each frame for the active person: ✓ picked, ↔ tracked, ⚠ lost.
-   - The scrubber shows the tracked people and red stretches where a person was lost. Click a stretch, or **＋ open this frame**, to pick the person there.
-   - With **auto** on (off by default), a changed pick tracks again by itself.
+   - The scrubber shows the tracked people and red stretches where a person was lost. Click a stretch, or **＋ add this frame**, to put that frame in the strip and pick the person there (✕ takes an added frame out again while nobody is picked on it).
+   - With **auto** on (off by default), a changed pick applies the chosen mode by itself.
 4. Run the workflow for the meshes; the scrubber then shows them over the video. No mesh where a person's mask is empty (`when_lost = hide`).
 
-Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode` is the look (it overrides the Mesh Options `color_mode`): `per_person` (default) is the flat blue / red palettes, or any look (`gnm_studio`, `silky_blue`, `flat_gray`, `regions`, `normals`). With `person_colors` on (default), each person gets its own hue in that look: person 1 keeps the look (gnm_studio cyan), person 2 turns red, with the same shading; `regions` and `normals` keep their own colors. Off: everyone in the same color. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
+Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode` is the look (it overrides the Mesh Options `color_mode`): `per_person` (default) is the same GNM studio mesh and lighting with separate blue and red hues, or any look (`gnm_studio`, `silky_blue`, `flat_gray`, `regions`, `normals`). **`gnm_studio` always uses the same blue and soft studio lighting for everyone**, even with `person_colors` on. Use this uniform blue look for Face Motion V3 512 regardless of the number of people. That toggle tints `silky_blue` and `flat_gray` by person. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
 
 ### MFM GNM v4 Extract Multi-Person (`MFM_GNMExtractMultiPerson`)
 For one or several people in one video.
@@ -135,10 +142,16 @@ For one or several people in one video.
 - **Camera cuts** (`shot_cuts`, on by default): after each cut every person is searched for again in the whole frame, so someone who comes back elsewhere is picked up. Flashes and fades are not cuts.
 - **Taking a person back:** inside their mask when masks are given; otherwise the biggest face for one person, or the face that looks most like them (a coarse color signature) for several.
 - **`person_1_mask` / `person_2_mask` (optional):** where each person is on each frame. They decide whose face gets which mesh (person k = mask k = `<Picture k>`), follow people through exits and cuts, and hide the mesh where a mask is empty. With masks, the number of people is the number of masks. A good source is *Super SAM Segment (Advanced)* with that person's picture as `reference_image`, steadied by *Super SAM Video Track*; any per-frame MASK works.
-- Each person is fitted separately, and all of them are drawn in one scene in the Mesh Options color_mode (gnm_studio is the Face Motion v2 look).
+- Each person is fitted separately, and all of them are drawn in one scene in the Mesh Options color_mode (gnm_studio uses the same studio blue for every person).
 - Outputs: `mesh_only`, `mesh_overlay`, `people` (with the per-frame presence) and `people_count`.
 
 `identity_mode = clean_prior` gives every person a random synthetic head (`prior_seed`, `prior_std`; person k uses `prior_seed + k - 1`) with the same motion. The generated faces then follow the reference pictures instead of the nose and face shape of the people in the video.
+
+### Editing two people from Mesh Picker
+
+**One editor.** Connect Mesh Picker `people` to Face Editor `people`. Leave `mfm_params` disconnected. Connect the original frames to `images` to see the video. Press **Load** after picking the people. Use **Person 1** and **Person 2** to switch the visible face at the same frame. Each face has separate keyframes, marks, shape edits and undo history. Queue the workflow to render both faces together. The `people` output carries all edited fits and `mfm_params` carries the selected face.
+
+**Separate editors.** Connect `people` to **MFM Split People**. Connect each numbered output to a different Face Editor's `mfm_params`. Route the edited `mfm_params` back to the same numbered inputs on **MFM Merge People**. To keep a face unchanged, connect it directly from Split to Merge. Connect the original video to Merge's `images` for the overlay. Use faces from the same clip in their original order. Split and Merge support up to four faces from Multi-Person Extract. The Picker provides up to two.
 
 ### MFM Face Editor (`MFM_GNMFaceEditor`)
 
@@ -252,3 +265,7 @@ Formats prompts in the caption layout of the MiniMax-H3 FaceMotion LoRAs: the `f
 - The SAM 3D Body weights have their own license.
 
 Check those licenses before any commercial use of the outputs.
+
+### MFM H3 Dialogue Guard
+
+For externally generated prompts, connect the text generator to `generated_prompt` and the original user request to `manual_prompt`. Feed the guard's `prompt` output into the H3 encoder. The guard removes unsupported H3 dialogue tags and common attributed quotations. To request specific words, include `<d>[Portuguese] Olá!</d>` in the original request. Each supplied line can appear only as many times as it was provided. The guard does not transcribe audio or validate ordinary descriptive prose.

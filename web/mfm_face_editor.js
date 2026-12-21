@@ -75,13 +75,18 @@ class Viewport {
     this.buf = { p: gl.createBuffer(), n: gl.createBuffer(), c: gl.createBuffer(), i: gl.createBuffer(), e: gl.createBuffer(), part: gl.createBuffer() };
     this.vao = gl.createVertexArray();
   }
+  setColors(colors) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buf.c);
+    gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
+  }
   setMesh(tri, colors, parts) {
     const gl = this.gl;
     this.tri = tri; this.count = tri.length;
     gl.bindVertexArray(this.vao);
     const attr = (name, buf, size, type, norm) => { const l = gl.getAttribLocation(this.prog, name); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, size, type, norm, 0, 0); };
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.buf.c); gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
+    this.setColors(colors);
     attr("c", this.buf.c, 3, gl.UNSIGNED_BYTE, true);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buf.part); gl.bufferData(gl.ARRAY_BUFFER, parts || new Uint8Array(colors.length / 3), gl.STATIC_DRAW);
     attr("part", this.buf.part, 1, gl.UNSIGNED_BYTE, false);
@@ -193,6 +198,11 @@ const TEMPLATE = `
 <div class="mfe" :class="{full}" @keydown.stop tabindex="-1" ref="root" @pointerenter="hot = true" @pointerleave="hot = false">
   <div class="top">
     <b style="white-space:nowrap">Face Editor</b>
+    <template v-if="info.people > 1">
+      <button v-for="n in info.people" :key="n" class="btn" :class="{on: person === n}"
+        :aria-pressed="person === n" :title="'Edit person ' + n" style="white-space:nowrap"
+        @click="switchPerson(n)">Person {{ n }}</button>
+    </template>
     <span class="muted hl">{{ linked ? 'Edits come from a link (agent): disconnect the edits input to keep hand edits.' : 'Drag a point · pupils: gaze (Shift: one eye) · right-drag / Alt+drag: orbit · wheel: zoom · middle-drag: pan · M: mark' }}</span>
     <span style="flex:1"></span>
     <span style="color:#9fd">{{ status }}</span>
@@ -341,7 +351,8 @@ api.addEventListener("mfm.agent", ({ detail }) => {
 
 // the editor lives in the node; `container` is the node's panel, `ctx` = { reload, restore: {t, view} }
 async function openEditor(node, container, ctx) {
-  const url = p => `/mfm/editor/${encodeURIComponent(node.id)}/${p}`;
+  let person = 1;
+  const url = p => `/mfm/editor/${encodeURIComponent(node.id)}/${p}?person=${person}`;
   const r = await api.fetchApi(url("info"));
   if (!r.ok) throw new Error((await r.text()) || "run the node once");
   const info = await r.json();
@@ -353,6 +364,12 @@ async function openEditor(node, container, ctx) {
   const inp = node.inputs?.find(i => i.name === "edits");
   const linked = inp?.link != null;
   if (linked && info.edits) { try { data = JSON.parse(info.edits); } catch { /* keep */ } }
+  // v1 workflows contain one track at the root. Keep it as person 1 when a Picker is connected.
+  const colors = [m.colors, ...(m.other_colors || [])];
+  const tracks = data.tracks || { 1: data };
+  person = Math.max(1, Math.min(info.people || 1, Number(data.person) || 1));
+  data = tracks[person] || {};
+  const history = new Map();
   const agentId = () => {
     const i = node.inputs?.find(x => x.name === "edits");
     if (i?.link == null) return null;
@@ -374,7 +391,7 @@ async function openEditor(node, container, ctx) {
     template: TEMPLATE,
     setup() {
       const st = reactive({
-        info, t: 0, keys: Array.isArray(data.keys) ? data.keys : [], marks: new Set(Array.isArray(data.marks) ? data.marks : []),
+        info, person, t: 0, keys: Array.isArray(data.keys) ? data.keys : [], marks: new Set(Array.isArray(data.marks) ? data.marks : []),
         status: "", playing: false, follow: true, linked, selected: -1, video: "", full: false, hot: false,
         view: { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, meshAlpha: 0.85, videoOpacity: 1, showVideo: true, wire: false, showHandles: true, xray: false },
         tab: "controls", filter: "", identity: (data.identity && typeof data.identity === "object") ? data.identity : {},
@@ -418,11 +435,15 @@ async function openEditor(node, container, ctx) {
       const isCameraView = computed(() => Math.abs(st.view.yaw) < 1e-6 && Math.abs(st.view.pitch) < 1e-6);
       const layerStyle = computed(() => ({ transform: `translate(${disp.ox}px, ${disp.oy}px) scale(${disp.s}) translate(${st.view.panX}px, ${st.view.panY}px) translate(${info.width / 2}px, ${info.height / 2}px) scale(${st.view.zoom}) translate(${-info.width / 2}px, ${-info.height / 2}px)` }));
 
+      let closed = false;
       const save = () => {
-        if (!widget) return;
+        if (closed) return;
         const out = { version: 1, keys: st.keys, marks: [...st.marks].sort((a, b) => a - b) };
         if (Object.keys(st.identity).length) out.identity = st.identity;
-        widget.value = JSON.stringify(out);
+        tracks[person] = out;
+        if (!widget || linked) return;
+        widget.value = JSON.stringify(info.people > 1 || Object.keys(tracks).length > 1
+          ? { version: 2, person, tracks } : out);
         widget.callback?.(widget.value); node.setDirtyCanvas?.(true, true);
       };
       let saveT = null;
@@ -522,6 +543,30 @@ async function openEditor(node, container, ctx) {
         }
       }
       const refresh = () => request("frame");
+      async function switchPerson(n) {
+        if (n === person || drag || closed) return;
+        st.playing = false;
+        while (busy || pending) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          if (closed) return;
+        }
+        clearTimeout(saveT);
+        save();
+        history.set(person, undoStack);
+        person = st.person = n;
+        vp?.setColors(b64(colors[n-1] || m.colors, Uint8Array));
+        undoStack = history.get(n) || [];
+        const trackData = tracks[n] || {};
+        st.keys = trackData.keys || [];
+        st.identity = trackData.identity || {};
+        st.marks = new Set(trackData.marks || []);
+        st.selected = -1;
+        st.tip.show = false;
+        verts = null;
+        save();
+        drawTrack();
+        refresh();
+      }
       const go = f => { st.t = Math.max(0, Math.min(info.frames - 1, f)); refresh(); };
       const step = d => go(st.t + d);
       const jumpKey = d => { const fs = st.keys.map(k => k.frame).sort((a, b) => a - b); const f = d > 0 ? fs.find(x => x > st.t) : fs.reverse().find(x => x < st.t); if (f !== undefined) go(f); };
@@ -643,7 +688,7 @@ async function openEditor(node, container, ctx) {
       }
       const ro = new ResizeObserver(layout);
       function close() {   // unmount (the node is removed or the panel reloads)
-        st.playing = false; window.removeEventListener("keydown", onKey, true); ro.disconnect(); OPEN.delete(api_); save();
+        st.playing = false; window.removeEventListener("keydown", onKey, true); ro.disconnect(); OPEN.delete(api_); clearTimeout(saveT); save(); closed = true;
         vm.unmount(); host.remove();
       }
       function toggleFull() {   // full screen = the same panel moved onto the page
@@ -660,7 +705,7 @@ async function openEditor(node, container, ctx) {
 
       nextTick(() => {
         try { vp = new Viewport(gl.value); } catch (e) { st.status = String(e.message || e); return; }
-        vp.setMesh(b64(m.triangles, Uint32Array), b64(m.colors, Uint8Array), m.parts ? b64(m.parts, Uint8Array) : null);
+        vp.setMesh(b64(m.triangles, Uint32Array), b64(colors[person-1] || m.colors, Uint8Array), m.parts ? b64(m.parts, Uint8Array) : null);
         ro.observe(stage.value); layout();
         window.addEventListener("keydown", onKey, true);
         OPEN.add(api_);
@@ -670,7 +715,7 @@ async function openEditor(node, container, ctx) {
       return { ...toRefs(st), root, stage, gl, ov, track, handles, exprGroups, jointGroups, rawGroups, shown, rawShown, rawActive,
         shapeShown, setShape, resetShape, poseCtl, key, isCameraView, layerStyle,
         regionColors: REGION_COLORS, hasAgent: !!agentId(), info,
-        pushUndo, undo, val, setCtl, addKey, deleteKey, changed, toggleMark, go, step, jumpKey, togglePlay, resetView, orbitTo,
+        switchPerson, pushUndo, undo, val, setCtl, addKey, deleteKey, changed, toggleMark, go, step, jumpKey, togglePlay, resetView, orbitTo,
         onWheel, onDown, onMove, onUp, onTrack, redraw, close, toggleFull, reload };
     },
   });
@@ -728,7 +773,7 @@ app.registerExtension({
       waiting = true; showEmpty("Fitting the clip and preparing the editor…");
       loadOnly.add(String(node.id));
       try { const p = await app.graphToPrompt(); await api.queuePrompt(0, p, { partialExecutionTargets: [String(node.id)] }); }
-      catch (e) { waiting = false; showEmpty("Connect mfm_params (MFM GNM v4 Extract) and the original images.", String(e.message || e)); }
+      catch (e) { waiting = false; showEmpty("Connect people from Mesh Picker or mfm_params from Extract. Images are optional.", String(e.message || e)); }
       finally { loadOnly.delete(String(node.id)); }
     }
     async function open(newSid) {

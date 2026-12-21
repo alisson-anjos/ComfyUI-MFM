@@ -3,7 +3,7 @@
 The panel in the node works like the BFS Video Segment Picker: a strip of frames on top, the chosen frame below with
 the people Super SAM finds on it outlined (hover one to see it, click to give it to the active person), points for
 anything it missed, and a whole-video scrubber that shows the tracked people (and, after a full run, the meshes).
-Up to two people: person 1 = blue mesh = <Picture 1>, person 2 = red mesh = <Picture 2>.
+Up to two people: person 1 = blue mask = <Picture 1>, person 2 = red mask = <Picture 2>.
 
 A person can be picked on several frames (once per camera shot, or where they come in): each pick is tracked with
 SAM 3.1's memory tracker (from the Super SAM checkpoint) forward and backward until halfway to that person's next
@@ -50,6 +50,43 @@ def _clamp01(v) -> float:
     return min(1.0, max(0.0, float(v)))
 
 
+# How "Apply tracking" (and a full run) turns the picks into masks, same names as the BFS Video Segment Picker.
+SCOPES = ["fill only empty masks", "only this frame", "from active frame onward", "from first selected frame onward",
+          "all frames"]
+
+
+def _parse_entry(e) -> dict | None:
+    """One added entry of a frame, like the BFS Segment Picker's: {id, points} (keep / exclude points), {id, text}
+    (found by text), {id, strokes} (painted), any of them with remove=True (cut out of the person's mask), or
+    {id, target, strokes} (brush edits of the object `target`: painted strokes grow it, erase strokes trim it)."""
+    try:
+        if not isinstance(e, dict) or not e.get("id"):
+            return None
+        out: dict = {"id": str(e["id"])[:32]}
+        if e.get("remove"):
+            out["remove"] = True
+        if e.get("text"):
+            t = str(e["text"]).strip()[:200]
+            return {**out, "text": t} if t else None
+        if e.get("strokes"):
+            strokes = []
+            for st in list(e["strokes"])[:300]:
+                pts = [[round(_clamp01(x), 4), round(_clamp01(y), 4)] for x, y in list(st.get("pts") or [])[:4000]]
+                if pts:
+                    strokes.append({"r": round(min(0.2, max(0.001, float(st.get("r", 0.02)))), 4), "pts": pts,
+                                    **({"erase": True} if st.get("erase") else {})})
+            if not strokes:
+                return None
+            if e.get("target"):
+                return {"id": out["id"], "target": str(e["target"])[:40], "strokes": strokes}
+            return {**out, "strokes": strokes}
+        pts = [{"x": round(_clamp01(p["x"]), 4), "y": round(_clamp01(p["y"]), 4), "label": 1 if p.get("label", 1) else 0}
+               for p in e.get("points") or []]
+        return {**out, "points": pts} if any(p["label"] for p in pts) else None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def parse_state(text: str | None) -> dict:
     try:
         s = json.loads(text) if text and str(text).strip() else {}
@@ -67,19 +104,16 @@ def parse_state(text: str | None) -> dict:
         for pk, v in (per.items() if isinstance(per, dict) else []):
             if str(pk) not in keys or not isinstance(v, dict):
                 continue
-            added = []
-            for e in v.get("added") or []:
-                try:
-                    pts = [{"x": round(_clamp01(p["x"]), 4), "y": round(_clamp01(p["y"]), 4), "label": 1 if p.get("label", 1) else 0}
-                           for p in e.get("points") or []]
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    continue
-                if e.get("id") and any(p["label"] for p in pts):
-                    added.append({"id": str(e["id"]), "points": pts})
+            added = [e for e in map(_parse_entry, v.get("added") or []) if e]
             out[str(pk)] = {"selected": [str(i) for i in v.get("selected") or []], "added": added}
         frames[f] = out
     run = s.get("run") if s.get("run") in ("load", "track") else "full"
-    return {"frames": frames, "run": run}
+    scope = s.get("scope") if s.get("scope") in SCOPES else SCOPES[0]
+    try:
+        active = max(0, int(s.get("active") or 0))
+    except (TypeError, ValueError):
+        active = 0
+    return {"frames": frames, "run": run, "scope": scope, "active": active}
 
 
 def picks_of(state: dict, k: int) -> dict[int, list[str]]:
@@ -92,9 +126,20 @@ def picks_of(state: dict, k: int) -> dict[int, list[str]]:
     return dict(sorted(out.items()))
 
 
-def added_on(state: dict, f: int) -> dict[str, list]:
-    """Point objects added on frame f (by either person: both select from the same objects)."""
-    return {e["id"]: e["points"] for per in state["frames"].get(f, {}).values() for e in per["added"]}
+def added_on(state: dict, f: int) -> dict[str, dict]:
+    """Entries added on frame f (by either person: both select from the same objects), by id."""
+    return {e["id"]: e for per in state["frames"].get(f, {}).values() for e in per["added"]}
+
+
+def _obj_sig(state: dict, f: int, oid: str):
+    """What decides the mask of object oid on frame f: its entry and the brush edits on it (None for a plain auto one;
+    a points entry without edits keeps the old signature, so tracks cached by older versions still match)."""
+    ent = added_on(state, f)
+    e = ent.get(oid.split(".")[0])
+    edits = [x["strokes"] for x in ent.values() if x.get("target") == oid]
+    if not edits:
+        return (e["points"] if set(e) == {"id", "points"} else {k: v for k, v in e.items() if k != "id"}) if e else None
+    return [{k: v for k, v in e.items() if k != "id"} if e else None, edits]
 
 
 # ------------------------------------------------------------------------------------------------------ Super SAM
@@ -220,21 +265,33 @@ def _frame_tensor(sess: dict, f: int) -> torch.Tensor:
 def candidates(sess: dict, f: int) -> list[tuple[float, np.ndarray]]:
     """(score, bool mask at view size) of what Super SAM finds for the prompt on frame f, left to right. Cached."""
     cache = sess["cands"]
-    if f in cache:
-        return cache[f]
+    if f not in cache:
+        cache[f] = _detect(sess, f, sess["prompt"])
+    return cache[f]
+
+
+def text_masks(sess: dict, f: int, text: str) -> list[tuple[float, np.ndarray]]:
+    """🔎 Find: what the model finds for another text on frame f (Super SAM: Molmo-3; SAM 3.1: its text prompt). Cached."""
+    key = ("text", f, text)
+    if key not in sess["points"]:
+        sess["points"][key] = _detect(sess, f, text)
+    return sess["points"][key]
+
+
+def _detect(sess: dict, f: int, prompt: str) -> list[tuple[float, np.ndarray]]:
     eng = engine(sess)
     inst: list = []
     if eng["kind"] == "supersam":
         cls, _ = _supersam()
         with torch.inference_mode():
-            cls().segment(super_sam_pipe=eng["pipe"], images=_frame_tensor(sess, f), prompt=sess["prompt"],
+            cls().segment(super_sam_pipe=eng["pipe"], images=_frame_tensor(sess, f), prompt=prompt,
                           confidence_threshold=sess["threshold"], isolate_top_instance=False, ref_priority=0.0,
                           offload_after_run=False, temporal_tracking=False, instances=inst)
     else:  # ComfyUI's SAM 3.1: text detection, every instance of each comma-separated prompt
         from comfy_extras.nodes_sam3 import SAM3_Detect
 
         with torch.inference_mode():
-            masks, boxes = SAM3_Detect.execute(model=eng["model"], image=_frame_tensor(sess, f), conditioning=_text_cond(sess),
+            masks, boxes = SAM3_Detect.execute(model=eng["model"], image=_frame_tensor(sess, f), conditioning=_text_cond(sess, prompt),
                                                threshold=sess["threshold"], refine_iterations=2, individual_masks=True).args
         scores = [b.get("score", 1.0) for b in (boxes[0] if boxes else [])]
         inst = [[(scores[i] if i < len(scores) else 1.0, (masks[i] > 0.5).cpu()) for i in range(masks.shape[0])]]
@@ -245,18 +302,18 @@ def candidates(sess: dict, f: int) -> list[tuple[float, np.ndarray]]:
             continue
         found.append((float(score), m))
     found.sort(key=lambda sm: np.nonzero(sm[1].any(0))[0].mean())
-    cache[f] = found
     return found
 
 
-def _text_cond(sess: dict):
-    """SAM 3.1 text conditioning for the prompt; each comma-separated part may find up to 8 objects."""
-    if sess.get("cond") is None:
+def _text_cond(sess: dict, prompt: str):
+    """SAM 3.1 text conditioning for a prompt; each comma-separated part may find up to 8 objects. Cached."""
+    conds = sess.setdefault("conds", {})
+    if prompt not in conds:
         clip = engine(sess)["clip"]
-        parts = [p.strip() for p in sess["prompt"].split(",") if p.strip()] or ["person"]
+        parts = [p.strip() for p in prompt.split(",") if p.strip()] or ["person"]
         text = ", ".join(p if ":" in p else f"{p}:8" for p in parts)
-        sess["cond"] = clip.encode_from_tokens_scheduled(clip.tokenize(text))
-    return sess["cond"]
+        conds[prompt] = clip.encode_from_tokens_scheduled(clip.tokenize(text))
+    return conds[prompt]
 
 
 def _sam31(sess: dict):
@@ -288,24 +345,66 @@ def point_mask(sess: dict, f: int, points: list[dict]) -> np.ndarray:
     return m
 
 
+def stroke_mask(H: int, W: int, strokes: list[dict], base: np.ndarray | None = None) -> np.ndarray:
+    """Brush strokes (relative points, radius relative to the width) painted in order on base (or an empty mask):
+    a stroke paints, an erase stroke clears."""
+    import cv2
+
+    m = base.astype(np.uint8) if base is not None else np.zeros((H, W), np.uint8)
+    for st in strokes:
+        v, r = 0 if st.get("erase") else 1, max(1, int(round(st["r"] * W)))
+        pts = [(int(round(x * (W - 1))), int(round(y * (H - 1)))) for x, y in st["pts"]]
+        cv2.circle(m, pts[0], r, v, -1)
+        for a, b in zip(pts, pts[1:]):
+            cv2.line(m, a, b, v, 2 * r)
+            cv2.circle(m, b, r, v, -1)
+    return m.astype(bool)
+
+
 def frame_objects(sess: dict, f: int, state: dict) -> list[dict]:
-    """Every clickable object of frame f: the Super SAM ones (a1, a2, ... left to right) and the point ones."""
+    """Every clickable object of frame f: the Super SAM ones (a1, a2, ... left to right) and the added ones (points,
+    text, painted; remove=True cuts out of the mask), with the brush edits applied to the objects they target."""
+    H, W = sess["frames"].shape[1:3]
     objs = [{"id": f"a{i + 1}", "label": sess["prompt"], "source": "auto", "score": round(s, 3), "mask": m}
             for i, (s, m) in enumerate(candidates(sess, f))]
-    for eid, pts in added_on(state, f).items():
-        m = point_mask(sess, f, pts)
-        if m.sum() >= 16:
-            objs.append({"id": eid, "label": "points", "source": "points", "entry": eid, "points": pts, "score": None, "mask": m})
+    ent = added_on(state, f)
+    for eid, e in ent.items():
+        if e.get("target"):
+            continue
+        cut = bool(e.get("remove"))
+        if "points" in e:
+            found = [("remove" if cut else "points", None, point_mask(sess, f, e["points"]))]
+        elif "text" in e:
+            found = [(e["text"], round(sc, 3), m) for sc, m in text_masks(sess, f, e["text"])]
+        else:
+            found = [("eraser" if cut else "brush", None, stroke_mask(H, W, e["strokes"]))]
+        for j, (label, score, m) in enumerate(found):
+            if m.sum() >= 16:
+                objs.append({"id": eid if j == 0 else f"{eid}.{j + 1}", "label": label, "source": "added", "entry": eid,
+                             "remove": cut, "score": score, "mask": m})
+    for o in objs:
+        edits = [x for x in ent.values() if x.get("target") == o["id"]]
+        if edits:
+            m = o["mask"]
+            for x in edits:
+                m = stroke_mask(H, W, x["strokes"], base=m)
+            o["mask"], o["edits"] = m, len(edits)
+    for o in objs:
+        o["sig"] = json.dumps(_obj_sig(state, f, o["id"]), sort_keys=True)
     return objs
 
 
 def pick_mask(sess: dict, f: int, ids: list[str], state: dict) -> np.ndarray:
+    """A person's mask on frame f: the picked objects, minus the picked remove objects."""
     H, W = sess["frames"].shape[1:3]
-    out = np.zeros((H, W), bool)
+    out, cut = np.zeros((H, W), bool), np.zeros((H, W), bool)
     for o in frame_objects(sess, f, state):
         if o["id"] in ids:
-            out |= o["mask"]
-    return out
+            if o.get("remove"):
+                cut |= o["mask"]
+            else:
+                out |= o["mask"]
+    return out & ~cut
 
 
 # ------------------------------------------------------------------------------------------------------- tracking
@@ -331,13 +430,30 @@ def _track(sess: dict, start: int, mask: np.ndarray, end: int) -> np.ndarray:
 
 
 def _track_key(state: dict, k: int) -> str:
-    return json.dumps([(f, sorted(ids), [added_on(state, f).get(i) for i in sorted(ids)])
+    return json.dumps([(f, sorted(ids), [_obj_sig(state, f, i) for i in sorted(ids)])
                        for f, ids in picks_of(state, k).items()], sort_keys=True)
 
 
+def _track_span(sess: dict, state: dict, picks: list, start: int, end: int, out: np.ndarray, status=None) -> None:
+    """Frames start..end of out from the picks inside them: each pick tracked back and forth until halfway to its
+    neighbouring picks (the first one back to start, the last one on to end)."""
+    out[start:end + 1] = False
+    for i, (f, ids) in enumerate(picks):
+        if status:
+            status(f"tracking from frame {f} ({i + 1}/{len(picks)})", i / max(1, len(picks)))
+        lo = start if i == 0 else (picks[i - 1][0] + f) // 2 + 1
+        hi = end if i == len(picks) - 1 else (f + picks[i + 1][0]) // 2
+        m = pick_mask(sess, f, ids, state)
+        if not m.any():
+            continue
+        out[f:hi + 1] = _track(sess, f, m, hi)
+        if lo < f:
+            out[lo:f + 1] = _track(sess, f, m, lo)[::-1]
+
+
 def person_track(sess: dict, state: dict, k: int, T: int, status=None) -> np.ndarray:
-    """(T, H, W) bool: each pick of person k tracked back and forth until halfway to that person's neighbouring picks.
-    Cached by the picks, so a full run after "Track" (or a new pick of the other person) does not track again."""
+    """(T, H, W) bool: every pick of person k tracked through the whole video ("all frames").
+    Cached by the picks, so the same picks never track again."""
     key = _track_key(state, k)
     if key in sess["tracks"]:
         return sess["tracks"][key]
@@ -348,22 +464,113 @@ def person_track(sess: dict, state: dict, k: int, T: int, status=None) -> np.nda
     H, W = sess["frames"].shape[1:3]
     out = np.zeros((T, H, W), bool)
     picks = [(f, ids) for f, ids in picks_of(state, k).items() if 0 <= f < T]
-    for i, (f, ids) in enumerate(picks):
-        if status:
-            status(f"person {k}: tracking from frame {f} ({i + 1}/{len(picks)})", i / max(1, len(picks)))
-        lo = 0 if i == 0 else (picks[i - 1][0] + f) // 2 + 1
-        hi = T - 1 if i == len(picks) - 1 else (f + picks[i + 1][0]) // 2
-        m = pick_mask(sess, f, ids, state)
-        if not m.any():
-            continue
-        out[f:hi + 1] = _track(sess, f, m, hi)
-        if lo < f:
-            out[lo:f + 1] = _track(sess, f, m, lo)[::-1]
+    _track_span(sess, state, picks, 0, T - 1, out, status)
     sess["tracks"][key] = out
     _save_track(sess, key, out)
     while len(sess["tracks"]) > 6:
         sess["tracks"].pop(next(iter(sess["tracks"])))
     return out
+
+
+def _pick_sigs(state: dict, k: int) -> dict[str, str]:
+    """{frame: signature of person k's pick there}, to see which picks changed since the last apply."""
+    return {str(f): json.dumps([sorted(ids), [_obj_sig(state, f, i) for i in sorted(ids)]], sort_keys=True)
+            for f, ids in picks_of(state, k).items()}
+
+
+def _applied_file(sess: dict, k: int) -> Path:
+    return sess["dir"] / f"applied_p{k}.npz"
+
+
+def applied(sess: dict, k: int):
+    """The masks last applied for person k ({"key", "picks", "out"}), also after a ComfyUI restart."""
+    a = sess.setdefault("applied", {})
+    if k not in a:
+        p = _applied_file(sess, k)
+        if not p.exists():
+            return None
+        try:
+            os.utime(sess["dir"])
+            d = np.load(p)
+            out = np.unpackbits(d["bits"], count=int(np.prod(d["shape"]))).reshape(tuple(d["shape"])).astype(bool)
+            a[k] = {"key": str(d["key"]), "picks": json.loads(str(d["picks"])), "out": out}
+        except Exception:
+            return None
+    return a[k]
+
+
+def _store_applied(sess: dict, k: int, key: str, picks: dict, out: np.ndarray) -> None:
+    sess.setdefault("applied", {})[k] = {"key": key, "picks": picks, "out": out}
+    try:
+        sess["dir"].mkdir(parents=True, exist_ok=True)
+        p = _applied_file(sess, k)
+        tmp = p.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, bits=np.packbits(out.reshape(-1)), shape=np.array(out.shape), key=np.array(key),
+                            picks=np.array(json.dumps(picks)))
+        os.replace(tmp, p)
+        from .nodes import _trim_cache
+
+        _trim_cache(keep=[sess["dir"]])
+    except OSError:
+        pass
+
+
+def apply_person(sess: dict, state: dict, k: int, T: int, status=None) -> np.ndarray:
+    """Person k's masks after applying the picks with state["scope"], starting from the last applied masks:
+    fill only empty masks: changed picks replace their frame and are tracked only into the empty frames next to them;
+    only this frame: the open frame only; from active frame onward / from first selected frame onward: tracked again
+    from that frame on, earlier frames kept; all frames: tracked again everywhere. Unchanged picks: nothing to do."""
+    key, sigs = _track_key(state, k), _pick_sigs(state, k)
+    prev = applied(sess, k)
+    if prev is not None and prev["key"] == key and prev["out"].shape[0] == T:
+        return prev["out"]
+    H, W = sess["frames"].shape[1:3]
+    picks = [(f, ids) for f, ids in picks_of(state, k).items() if 0 <= f < T]
+    scope = state.get("scope", SCOPES[0])
+    if prev is None or prev["out"].shape != (T, H, W) or scope == "all frames":
+        out = person_track(sess, state, k, T, status).copy()
+    else:
+        out, old = prev["out"].copy(), prev["picks"]
+        if scope == "only this frame":
+            a = min(T - 1, state.get("active", 0))
+            ids = dict(picks).get(a)
+            out[a] = pick_mask(sess, a, ids, state) if ids else False
+        elif scope in ("from active frame onward", "from first selected frame onward"):
+            start = min(T - 1, state.get("active", 0)) if scope == "from active frame onward" else (picks[0][0] if picks else 0)
+            later = [p for p in picks if p[0] >= start]
+            if later:
+                _track_span(sess, state, later, start, T - 1, out, status)
+        else:  # fill only empty masks
+            edited = [(f, ids) for f, ids in picks if old.get(str(f)) != sigs[str(f)]]
+            for i, (f, ids) in enumerate(edited):
+                if status:
+                    status(f"frame {f}: applying the pick and filling the empty frames next to it ({i + 1}/{len(edited)})",
+                           i / max(1, len(edited)))
+                m = pick_mask(sess, f, ids, state)
+                if not m.any():
+                    continue
+                out[f] = m
+                hi = lo = f
+                while hi + 1 < T and not out[hi + 1].any():
+                    hi += 1
+                while lo > 0 and not out[lo - 1].any():
+                    lo -= 1
+                if hi > f:
+                    out[f:hi + 1] = _track(sess, f, m, hi)
+                if lo < f:
+                    out[lo:f + 1] = _track(sess, f, m, lo)[::-1]
+    _store_applied(sess, k, key, sigs, out)
+    return out
+
+
+def shown_track(sess: dict, state: dict, k: int):
+    """What the panel and a frames-only run show for person k: the last applied masks, else a cached track."""
+    if not picks_of(state, k):
+        return None
+    a = applied(sess, k)
+    if a is not None and a["out"].shape[0] == sess["frames"].shape[0]:
+        return a["out"]
+    return cached_track(sess, state, k)
 
 
 def cached_track(sess: dict, state: dict, k: int):
@@ -481,8 +688,9 @@ def _box(m: np.ndarray) -> list[float]:
 
 
 def panel_object(sess: dict, f: int, o: dict) -> dict:
-    key = ("obj", f, o["id"], json.dumps(o.get("points")))
+    key = ("obj", f, o["id"], o.get("sig"))
     return {"id": o["id"], "label": o["label"], "source": o["source"], "entry": o.get("entry"), "score": o["score"],
+            "remove": bool(o.get("remove")), "edits": o.get("edits", 0),
             "area": round(float(o["mask"].mean()), 5), "box": _box(o["mask"]), "mask": _mask_file(sess, key, o["mask"])}
 
 
@@ -495,9 +703,10 @@ def frame_view(sess: dict, f: int, state: dict) -> dict:
     H, W = sess["frames"].shape[1:3]
     tracks = []
     for k in range(1, MAX_PEOPLE + 1):
-        tr = cached_track(sess, state, k)
+        tr = shown_track(sess, state, k)
         if tr is not None and f < tr.shape[0] and tr[f].any():
-            tracks.append({"person": k, "mask": _mask_file(sess, ("trk", _track_key(state, k), f), tr[f])})
+            tag = hashlib.sha1(tr[f].tobytes()).hexdigest()[:12]
+            tracks.append({"person": k, "mask": _mask_file(sess, ("trk", k, f, tag), tr[f])})
     return {"frame": f, "width": int(W), "height": int(H), "image": sess["files"][("img", f)],
             "objects": [panel_object(sess, f, o) for o in frame_objects(sess, f, state)], "tracks": tracks}
 
@@ -610,7 +819,7 @@ class _StatusProgress(_Progress):
 
 
 class MFM_MeshPicker:
-    """Pick by hand (on any frames) who gets a mesh, track them with Super SAM / SAM 3.1, extract color-coded meshes."""
+    """Pick by hand (on any frames) who gets a mesh, track them with Super SAM / SAM 3.1, render meshes in the selected color mode."""
 
     CATEGORY = "MFM / FaceMotion"
     FUNCTION = "pick"
@@ -631,8 +840,8 @@ class MFM_MeshPicker:
                 "sam_model": (model_choices(), {"default": DEFAULT_MODEL, "tooltip": "Finds, clicks and tracks the people. sam3.1_multiplex (default): ComfyUI's own SAM 3.1, no other node pack. Super SAM (supersam_molmo3_4b_int8_convrot, needs the SuperSAM nodes): Molmo-3 finds the people, better in hard scenes (crowds, small or covered faces, a described person)."}),
                 "prompt": ("STRING", {"default": "person", "tooltip": "What Super SAM outlines to click (any language). Points pick anything else."}),
                 "threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.95, "step": 0.05, "tooltip": "Super SAM confidence for the clickable objects."}),
-                "color_mode": (["per_person", *mfm_render.COLOR_MODES], {"default": "per_person", "tooltip": "The look of the meshes (it overrides the Mesh Options color_mode). per_person: the flat blue / red palettes. gnm_studio is the Face Motion v2 look."}),
-                "person_colors": ("BOOLEAN", {"default": True, "tooltip": "On: each person in its own hue within the look (person 1 as the look, e.g. gnm_studio cyan; person 2 red), so the mesh says who is <Picture 1> / <Picture 2>. Off: everyone in the same color. regions and normals always keep their own colors."}),
+                "color_mode": (["per_person", *mfm_render.COLOR_MODES], {"default": "per_person", "tooltip": "The look of the meshes (it overrides the Mesh Options color_mode). gnm_studio: all faces in studio blue for Face Motion V3 512. per_person: same studio mesh and lighting, different hues."}),
+                "person_colors": ("BOOLEAN", {"default": True, "tooltip": "Tint silky_blue or flat_gray by person. gnm_studio always renders every face in the same studio blue. Choose per_person for blue and red."}),
                 **req,
                 "selection": ("STRING", {"default": "{}", "multiline": False}),
             },
@@ -662,9 +871,9 @@ class MFM_MeshPicker:
                 for n, k in enumerate(people):
                     def sub(text, p, n=n):
                         status(text, 0.05 + 0.3 * (n + (p or 0)) / len(people))
-                    tracks[k] = person_track(sess, state, k, T, sub)
+                    tracks[k] = apply_person(sess, state, k, T, sub)
             else:
-                tracks = {k: tr for k in people if (tr := cached_track(sess, state, k)) is not None}
+                tracks = {k: tr for k in people if (tr := shown_track(sess, state, k)) is not None}
         for k, tr in tracks.items():
             seen = tr.reshape(T, -1).any(1)
             lines.append(f"person {k} ({mfm_render.PERSON_PALETTES[k - 1]['name']}): picked on frames "
@@ -678,11 +887,13 @@ class MFM_MeshPicker:
             if not people:
                 lines.append(f"nobody picked: the faces of the first frame (up to {MAX_PEOPLE}), left to right")
             status("fitting the meshes (GNM)", 0.35)
-            if color_mode != "per_person":
-                kw["render_options"] = {**(kw.get("render_options") or {}), "color_mode": color_mode}
+            # The picker owns the look, including when Mesh Options supplies a different mode.
+            kw["render_options"] = {**(kw.get("render_options") or {}),
+                                    "color_mode": color_mode}
             mo, ov, ppl, n = MFM_GNMExtractMultiPerson().extract(
                 images, fps, len(masks) if masks else MAX_PEOPLE, person_masks=masks or None,
-                person_colors=color_mode == "per_person", person_hues=bool(person_colors) and color_mode != "per_person", progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
+                person_colors=color_mode == "per_person", person_hues=bool(person_colors) and color_mode in ("silky_blue", "flat_gray"),
+                progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
             lines.append(f"{n} mesh(es)")
             if unload_model:
                 unload()
@@ -732,18 +943,21 @@ def register_routes() -> None:
         """One frame for the panel ({sid, frame, state}): image, Super SAM objects, point objects, tracked masks."""
         return await _run(request, lambda sess, f, b: frame_view(sess, f, parse_state(json.dumps(b.get("state") or {}))))
 
-    @routes.post("/mfm/meshpick/points")
-    async def points(request):
-        """An object from keep / exclude points on one frame ({sid, frame, entry: {id, points}})."""
+    @routes.post("/mfm/meshpick/add")
+    async def add(request):
+        """The open frame again after an entry was added or edited ({sid, frame, state, entry: id}): the state already
+        holds the entry; an error if it found nothing."""
         def work(sess, f, b):
-            st = parse_state(json.dumps({"frames": {str(f): {"1": {"added": [b.get("entry") or {}]}}}}))
-            add = st["frames"].get(f, {}).get("1", {}).get("added") or []
-            if not add:
-                return {"error": "Place at least one keep point."}
-            objs = [o for o in frame_objects(sess, f, st) if o["id"] == add[0]["id"]]
-            if not objs:
-                return {"error": "The points gave an empty mask: try other points."}
-            return {"objects": [panel_object(sess, f, o) for o in objs]}
+            st = parse_state(json.dumps(b.get("state") or {}))
+            eid = str(b.get("entry") or "")
+            e = added_on(st, f).get(eid)
+            if e is None:
+                return {"error": "Nothing to add: place a keep point, type a text or paint first."}
+            view = frame_view(sess, f, st)
+            if not e.get("target") and not any(o.get("entry") == eid for o in view["objects"]):
+                return {"error": f"Nothing found for “{e['text']}”: try other words or a lower threshold." if "text" in e
+                        else "The painted area is empty." if "strokes" in e else "The points gave an empty mask: try other points."}
+            return view
         return await _run(request, work)
 
 
