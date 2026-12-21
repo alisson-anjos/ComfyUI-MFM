@@ -26,7 +26,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
 | `07_body_and_head_merge` | SAM 3D Body (MHR) body + GNM head as one mesh |
 | `08_wireframe_landmarks` | Google's 729-point face wireframe |
 | `09_vlm_pictures_and_key_frames` | Reference pictures + a few key frames batched for a VLM |
-| `10_vlm_auto_refine` | A VLM (Molmo-3 from [SuperSAM](https://github.com/alisson-anjos/SuperSAM)) fixes the mesh with the Face Editor's controls, then the editor shows its keys |
+| `10_vlm_auto_refine` | **Untested (experimental).** A VLM (Molmo-3 from [SuperSAM](https://github.com/alisson-anjos/SuperSAM)) fixes the mesh with the Face Editor's controls, then the editor shows its keys |
 
 ## Install
 
@@ -213,6 +213,8 @@ The editor is a 3D view. The mesh is drawn over the video through the fit's own 
 ### MFM Face Tools (`MFM_FaceTools`) and MFM VLM Agent (`MFM_VLMAgent`)
 
 A vision-language model fixes the mesh by itself, with the Face Editor's controls as tools. It never writes coordinates: it looks at the video beside the mesh, calls a tool (`set` controls, `align`, `look`, `delete`, `next`), looks again, and so on. Every change is a Face Editor key that you can review and correct (example workflow `10_vlm_auto_refine`).
+
+> **Untested.** The agent and the `10_vlm_auto_refine` workflow have not been validated end to end yet; expect rough edges and report what you find.
 
 - **Model**: Molmo-3 by default, from **SuperSAM Load Molmo-3 (VLM only)** in the [SuperSAM nodes](https://github.com/alisson-anjos/SuperSAM), with the checkpoint [`unified/supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors) in `models/checkpoints`. It watches the clip as a video to find the wrong spans, and it points: `align` finds the nose, chin, mouth corners or tongue in the video and pulls the mesh there (head pose first, then expression). Any VLM from **Load CLIP** (Qwen3.5...) also works in the `clip` input: it judges contact sheets and moves the sliders, without `align`.
 - **Face Tools** sets what the agent may change: `controls` (all, or a list such as `tongue_out, jaw_open`), `allow_head_pose`, the starting `edits` and `marked_frames`.
