@@ -28,6 +28,10 @@ def clean_prompt(generated, manual):
     for match in _SOURCE.finditer(_LINE.sub("", manual)):
         allowed[match[1].strip()] += 1
 
+    explicit_speech = bool(allowed) or re.search(
+        r"\b(?:speak\w*|talk\w*|say\w*|sing\w*|conversation|dialogue|fala\w*|diz\w*|convers\w*|canta\w*|voz|diálogo|habla\w*)\b",
+        manual, re.I)
+
     def replace(match):
         words = _words(match)
         if words is None:
@@ -41,6 +45,9 @@ def clean_prompt(generated, manual):
     if re.search(r"</?d\s*>", _TAG.sub("", text), re.I) or any(
             re.search(r"</?d\s*>", line, re.I) for line in _TAG.findall(text)):
         raise ValueError("Malformed dialogue tag. Regenerate or remove the broken tag.")
+    if not explicit_speech and text != generated:
+        # Discard stock sound summaries that only describe the rejected dialogue.
+        text = re.sub(r"(?im)^(overall_soundscape:)[ \t]*(?:two (?:people|men|women) are speaking|a (?:man|woman)'s voice is (?:speaking clearly|clearly audible))\.?[ \t]*$", r"\1 N/A", text)
     if text != generated:
         text = re.sub(r"[ \t]+(?=\n|$)", "", text)
         text = re.sub(r"(?im)^(overall_soundscape|non_diegetic_music):[ \t]*(?=\n(?:\s*\w+:)|\Z)", r"\1: N/A", text)

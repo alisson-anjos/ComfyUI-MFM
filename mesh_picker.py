@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 from . import mfm_render
-from .nodes import MFM_GNMExtractMultiPerson, _Progress, _tensor_to_uint8
+from .nodes import MFM_GNMLandmarks2D, MFM_GNMExtractMultiPerson, _Progress, _tensor_to_uint8
 
 MAX_PEOPLE = 2
 VIEW_SIDE = 1024         # long side of the frames the panel shows and the picker segments / tracks
@@ -172,6 +172,34 @@ def model_choices() -> list[str]:
     return names if any(n.endswith(DEFAULT_MODEL) for n in names) else [DEFAULT_MODEL, *names]
 
 
+def _download_checkpoint(url: str, filename: str) -> str:
+    """Download a picker model from Hugging Face into models/checkpoints (first use), logging where and how big."""
+    import shutil
+
+    import folder_paths
+
+    repo_id, rest = url.split("huggingface.co/", 1)[1].split("/blob/main/", 1)
+    repo_id = repo_id.strip("/")
+    dest_dir = folder_paths.get_folder_paths("checkpoints")[0]
+    dest = os.path.join(dest_dir, filename)
+    print(f"[MFM] Mesh Picker: {filename} is not in models/checkpoints; downloading it once from "
+          f"https://huggingface.co/{repo_id} into {dest_dir} (several GB, the progress bar follows)", flush=True)
+    t0 = time.time()
+    try:
+        from huggingface_hub import hf_hub_download
+
+        staging = os.path.join(dest_dir, ".mfm_download")
+        got = hf_hub_download(repo_id=repo_id, filename=rest, local_dir=staging)
+        shutil.move(got, dest)
+        shutil.rmtree(staging, ignore_errors=True)
+    except Exception as e:
+        raise RuntimeError(f"MFM Mesh Picker: could not download {filename} ({e}). "
+                           f"Download it by hand into models/checkpoints: {url}") from e
+    print(f"[MFM] Mesh Picker: downloaded {filename} ({os.path.getsize(dest) / 2**30:.2f} GB) in "
+          f"{time.time() - t0:.0f}s -> {dest}", flush=True)
+    return dest
+
+
 def is_supersam(name: str) -> bool:
     return "supersam" in os.path.basename(name).lower()
 
@@ -184,12 +212,7 @@ def load_engine(name: str) -> dict:
     if name in _ENGINES:
         _ENGINES.move_to_end(name)
         return _ENGINES[name]
-    path = folder_paths.get_full_path("checkpoints", name)
-    if path is None:
-        url = SAM31_URL if name.endswith(DEFAULT_MODEL) else SUPERSAM_URL if name.endswith(SUPERSAM_MODEL) else ""
-        hint = f" Download it into models/checkpoints: {url}" if url else ""
-        raise RuntimeError(f"MFM Mesh Picker: {name} is not in models/checkpoints.{hint}")
-    _ENGINES.clear()   # one model in memory
+    loader = None
     if is_supersam(name):
         import nodes as comfy_nodes
 
@@ -198,6 +221,14 @@ def load_engine(name: str) -> dict:
             raise RuntimeError("MFM Mesh Picker: Super SAM checkpoints need the SuperSAM nodes "
                                "(https://github.com/alisson-anjos/SuperSAM). Without them, pick a SAM 3.1 checkpoint "
                                "(sam3.1_multiplex) in sam_model.")
+    path = folder_paths.get_full_path("checkpoints", name)
+    if path is None:
+        url = SAM31_URL if name.endswith(DEFAULT_MODEL) else SUPERSAM_URL if name.endswith(SUPERSAM_MODEL) else ""
+        if not url:
+            raise RuntimeError(f"MFM Mesh Picker: {name} is not in models/checkpoints.")
+        path = _download_checkpoint(url, os.path.basename(name))
+    _ENGINES.clear()   # one model in memory
+    if loader is not None:
         eng = {"kind": "supersam", "pipe": loader().load(name, "auto")[0]}
     else:
         import comfy.sd
@@ -818,14 +849,56 @@ class _StatusProgress(_Progress):
             self.status("fitting the meshes (GNM)", self.lo + (self.hi - self.lo) * max(0.0, min(1.0, frac)), log=False)
 
 
+def _picker_landmarks(group, mode, fps):
+    """Reuse the fitted tracks at their working resolution. Never draw missing faces."""
+    if mode == "off" or not group.get("npz_paths"):
+        return None, ""
+    output = None
+    tracks = []
+    slots = group.get("marker_slots") or range(1, len(group["npz_paths"]) + 1)
+    for slot, path in zip(slots, group["npz_paths"]):
+        with np.load(path) as data:
+            width, height = map(int, data["size"])
+            count = group["frame_count"]
+            present = data["present"][:count].astype(bool) if "present" in data else np.ones(count, bool)
+            xy = data["landmarks_2d"][:count]
+            weights = data["landmarks_weights"][:count]
+            frames = [dict(xy=np.nan_to_num(points).astype(float).round(3).tolist(),
+                           weights=np.nan_to_num(w).astype(float).round(5).tolist()) if seen else None
+                      for points, w, seen in zip(xy, weights, present)]
+            tracks.append(dict(person=int(slot), frames=frames))
+        if mode != "data_only":
+            layer = MFM_GNMLandmarks2D().render({"npz_path": path}, mode, 1.8, 1.0)[0][:count]
+            layer[torch.from_numpy(~present)] = 0
+            if output is None:
+                output = layer
+            else:
+                torch.maximum(output, layer, out=output)
+    from .nodes import _cache_root
+    root = _cache_root()
+    cache = Path(os.environ.get("GNM_CACHE_DIR") or root / "gnm_cache")
+    meta = cache / "prediction/v4_0/landmarks/head/edge_xxs/metadata.json"
+    payload = dict(schema="gnm_v4_729_v1", width=width, height=height, fps=float(fps),
+                   frame_count=int(group["frame_count"]), coordinates="pixel_xy_top_left", people=tracks)
+    if meta.is_file():
+        tasks = json.loads(meta.read_text(encoding="utf-8"))["signatures"][0]["tasks"]
+        lm = next((t["landmarks"] for t in tasks if "landmarks" in t), {})
+        if len(lm.get("landmark_indices", [])) == 729:
+            payload["landmark_indices"] = lm["landmark_indices"]
+            payload["edges"] = [[e["first"], e["second"]] for e in lm.get("connectivity", [])]
+    if not payload.get("edges") and (root / "connectivity_729.npy").is_file():
+        payload["edges"] = np.load(root / "connectivity_729.npy").tolist()
+    return output, json.dumps(payload, separators=(",", ":"), allow_nan=False)
+
+
 class MFM_MeshPicker:
     """Pick by hand (on any frames) who gets a mesh, track them with Super SAM / SAM 3.1, render meshes in the selected color mode."""
 
     CATEGORY = "MFM / FaceMotion"
     FUNCTION = "pick"
     OUTPUT_NODE = True
-    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PEOPLE", "INT", "MASK", "MASK", "STRING", "FLOAT")
-    RETURN_NAMES = ("mesh_only", "mesh_overlay", "people", "people_count", "person_1_mask", "person_2_mask", "report", "fps")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PEOPLE", "INT", "MASK", "MASK", "STRING", "FLOAT", "IMAGE", "STRING")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "people", "people_count", "person_1_mask", "person_2_mask", "report", "fps", "landmarks_image", "landmarks_json")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -840,7 +913,7 @@ class MFM_MeshPicker:
                 "sam_model": (model_choices(), {"default": DEFAULT_MODEL, "tooltip": "Finds, clicks and tracks the people. sam3.1_multiplex (default): ComfyUI's own SAM 3.1, no other node pack. Super SAM (supersam_molmo3_4b_int8_convrot, needs the SuperSAM nodes): Molmo-3 finds the people, better in hard scenes (crowds, small or covered faces, a described person)."}),
                 "prompt": ("STRING", {"default": "person", "tooltip": "What Super SAM outlines to click (any language). Points pick anything else."}),
                 "threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.95, "step": 0.05, "tooltip": "Super SAM confidence for the clickable objects."}),
-                "color_mode": (["per_person", *mfm_render.COLOR_MODES], {"default": "per_person", "tooltip": "The look of the meshes (it overrides the Mesh Options color_mode). gnm_studio: all faces in studio blue for Face Motion V3 512. per_person: same studio mesh and lighting, different hues."}),
+                "color_mode": (["per_person", *mfm_render.COLOR_MODES], {"default": "per_person", "tooltip": "The look of the meshes (it overrides the Mesh Options color_mode). gnm_studio: all faces in studio blue for Face Motion V3 512. per_person: the look of the multi-person training guides, each person in its own soft palette (blue, red, green, gold) under a soft key light."}),
                 "person_colors": ("BOOLEAN", {"default": True, "tooltip": "Tint silky_blue or flat_gray by person. gnm_studio always renders every face in the same studio blue. Choose per_person for blue and red."}),
                 **req,
                 "selection": ("STRING", {"default": "{}", "multiline": False}),
@@ -849,12 +922,15 @@ class MFM_MeshPicker:
                 "unload_model": ("BOOLEAN", {"default": True, "tooltip": "Free the picker's model from VRAM after a normal run (Load frames and Track keep it, for clicking). Tracks are cached (also on disk), so running the workflow again does not segment again."}),
                 "super_sam_pipe": ("SUPER_SAM_PIPE", {"tooltip": "Optional: a Super SAM loaded elsewhere in the workflow (shares it, sam_model is ignored)."}),
                 **opt,
+                "mesh_background": (["black", "white", "gray"], {"default": "black", "tooltip": "Background of mesh_only. Keep black for Face Motion V3 512. The overlay and merged tracks keep their own backgrounds."}),
+                "identity_marker": (["off", "edge", "numbering"], {"tooltip": "Experimental mesh_only markers by Picker slot. Edge uses yellow for 1 and red for 2. Numbering draws 1 or 2 high on the head. Off keeps the V3 512 training look."}),
+                "landmarks_2d": (["off", "google_wireframe_green", "wireframe_confidence_turbo", "data_only"], {"tooltip": "Export 729 points and weights per visible face and frame in working-resolution pixels. Green and TURBO also render all tracked faces on black. Off skips both outputs."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     def pick(self, images, fps, sam_model, prompt, threshold, color_mode="per_person", person_colors=True, selection="{}",
-             unload_model=True, super_sam_pipe=None,
+             unload_model=True, super_sam_pipe=None, mesh_background="black", identity_marker="off", landmarks_2d="off",
              unique_id=None, **kw):
         status = _Status(unique_id)
         state = parse_state(selection)
@@ -889,16 +965,24 @@ class MFM_MeshPicker:
             status("fitting the meshes (GNM)", 0.35)
             # The picker owns the look, including when Mesh Options supplies a different mode.
             kw["render_options"] = {**(kw.get("render_options") or {}),
-                                    "color_mode": color_mode}
+                                    "color_mode": color_mode, "mesh_background": mesh_background,
+                                    "identity_marker": identity_marker,
+                                    "marker_slots": tuple(k for k in people if k in tracks)}
             mo, ov, ppl, n = MFM_GNMExtractMultiPerson().extract(
                 images, fps, len(masks) if masks else MAX_PEOPLE, person_masks=masks or None,
                 person_colors=color_mode == "per_person", person_hues=bool(person_colors) and color_mode in ("silky_blue", "flat_gray"),
                 progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
+            # A picker canvas is local to mesh_only, not part of the track data.
+            if ppl.get("render_options"):
+                ppl["render_options"].pop("mesh_background", None)
+                ppl["identity_marker"] = ppl["render_options"].pop("identity_marker", "off")
+                ppl["marker_slots"] = ppl["render_options"].pop("marker_slots", ()) or tuple(range(1, n + 1))
             lines.append(f"{n} mesh(es)")
             if unload_model:
                 unload()
         else:
             lines.append("frames loaded" if state["run"] == "load" else "people tracked (run the workflow for the meshes)")
+        lm_image, lm_json = _picker_landmarks(ppl, landmarks_2d, fps)
         status("making the previews", 0.97, log=False)
         with sess["lock"]:
             timeline = timeline_files(sess, tracks, ov)
@@ -910,7 +994,7 @@ class MFM_MeshPicker:
         m1 = masks[0] if masks else None
         m2 = masks[1] if len(masks) > 1 else None
         return {"ui": {"mfm_meshpick": [ui]},
-                "result": (mo if mo is not None else empty, ov if ov is not None else empty, ppl, n, m1, m2, "\n".join(lines), float(fps))}
+                "result": (mo if mo is not None else empty, ov if ov is not None else empty, ppl, n, m1, m2, "\n".join(lines), float(fps), lm_image, lm_json)}
 
 
 def register_routes() -> None:

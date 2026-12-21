@@ -37,7 +37,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
    ~/.venvs/gnm_v4/bin/pip install -r requirements-gnm.txt
    ```
    The nodes find `~/.venvs/gnm_v4` on their own (`Scripts\python.exe` on Windows). To use another interpreter, set `MFM_GNM_PYTHON=/path/to/python`.
-3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache). Workflow 07 also needs ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
+3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache); each file is logged as `[MFM] Downloading ...` / `[MFM] Downloaded ...`. Workflow 07 also needs ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
 
 4. **Disk use.** The video frames are handed to the GNM worker through RAM (`/dev/shm` on Linux/WSL), so a full disk does not stop the nodes. Fits (a few MB each, slow to redo) and posed vertices (float16, quick to redo) are cached in the system temp folder (`comfyui_mfm_cache`), trimmed to **2 GB**: posed vertices go first, then the oldest fits. Set `MFM_CACHE_MAX_GB` to change the limit (`0` keeps only the current job).
 
@@ -110,7 +110,7 @@ Draws the mesh over the head(s) of the original video. It handles several people
 
 The multi-person extractor with manual picking, in one node, with a panel built like the BFS Video Segment Picker. Up to two people: person 1 = `<Picture 1>`, person 2 = `<Picture 2>`. Blue and red identify the tracking masks. In `gnm_studio` both rendered faces are blue.
 
-The node loads its model itself (`sam_model`, from `models/checkpoints`, kept loaded between runs); no loader node is needed:
+The node loads its model itself (`sam_model`, from `models/checkpoints`, kept loaded between runs); no loader node is needed. A missing SAM 3.1 or Super SAM checkpoint is downloaded from Hugging Face into `models/checkpoints` on first use, and the console log shows the source, destination, progress, size and time:
 - **SAM 3.1** (default, [`sam3.1_multiplex_fp16.safetensors`](https://huggingface.co/Comfy-Org/sam3.1/blob/main/checkpoints/sam3.1_multiplex_fp16.safetensors), 1.7 GB): ComfyUI's own SAM 3.1 finds the people from the text `prompt`, segments and tracks them. Works with ComfyUI alone, no other node pack.
 - **Super SAM** ([`supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors), 7.5 GB): Molmo-3 finds the people, the SAM 3.1 inside the checkpoint segments and tracks them. Better in hard scenes: crowds, small or covered faces, a described person (`prompt = the woman in red`). Needs the [SuperSAM](https://github.com/alisson-anjos/SuperSAM) nodes installed.
 - `super_sam_pipe` (optional) shares a Super SAM already loaded elsewhere in the workflow; `sam_model` is then ignored.
@@ -132,7 +132,16 @@ The node loads its model itself (`sam_model`, from `models/checkpoints`, kept lo
    - With **auto** on (off by default), a changed pick applies the chosen mode by itself.
 4. Run the workflow for the meshes; the scrubber then shows them over the video. No mesh where a person's mask is empty (`when_lost = hide`).
 
-Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode` is the look (it overrides the Mesh Options `color_mode`): `per_person` (default) is the same GNM studio mesh and lighting with separate blue and red hues, or any look (`gnm_studio`, `silky_blue`, `flat_gray`, `regions`, `normals`). **`gnm_studio` always uses the same blue and soft studio lighting for everyone**, even with `person_colors` on. Use this uniform blue look for Face Motion V3 512 regardless of the number of people. That toggle tints `silky_blue` and `flat_gray` by person. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
+Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode` is the look (it overrides the Mesh Options `color_mode`): `per_person` (default) is the look of the multi-person training guides (each person in its own soft palette: blue, red, green, gold, under a soft key light), or any look (`gnm_studio`, `silky_blue`, `flat_gray`, `regions`, `normals`). **`gnm_studio` always uses the same blue and soft studio lighting for everyone**, even with `person_colors` on. Use this uniform blue look for Face Motion V3 512 regardless of the number of people. That toggle tints `silky_blue` and `flat_gray` by person. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
+
+#### Picker guides and datasets
+
+- `mesh_background` fills the isolated mesh with black, gray or white. The overlay retains the input video. Use MFM Reference Background for photos only.
+- `identity_marker` defaults to `off`. For experimental guides, `edge` outlines person 1 in yellow and person 2 in red. `numbering` draws a digit on each visible head. Connect `people` and the caption to MFM Mesh Marker Caption when conditioning on `mesh_only`. Leave markers off for the original V3 512 style.
+- `reference_count` on MFM Mesh Marker Caption (optional, from MFM Reference Pictures `count`): with one reference picture the caption keeps only `<Subject 1>` / `<Picture 1>`. A second subject the VLM saw in the guide is folded into `<Subject 1>` and its definition is removed, so the generated person follows Picture 1.
+- `mhr_pose_data` (optional, from Run SAM3D Body Prediction on the same video): every picked person gets the full MHR body with the GNM head on it, rendered as one mesh with one depth buffer, so hands in front of faces and people in front of each other are drawn correctly. Bodies are matched to heads on every frame by where their heads project. `body_neck_cut` sets where the MHR head is removed (raise it if a gap shows at the neck). The Face Editor does not redraw the bodies yet.
+- `landmarks_2d` defaults to `off`. Choose `data_only` to export `landmarks_json` without rendering. Green and TURBO also output `landmarks_image` on black. These are tracked observations before mesh edits.
+- The JSON includes working width, height, fps and one track per Picker slot. Each frame has 729 pixel coordinates (x right, y down, origin at top left) and weights. Missing faces are null. When available, `edges` indexes the 729 points and `landmark_indices` maps them to GNM vertices. Keep the original NPZ files for full precision.
 
 ### MFM GNM v4 Extract Multi-Person (`MFM_GNMExtractMultiPerson`)
 For one or several people in one video.

@@ -116,13 +116,17 @@ class RenderOptions:
     supersample: int = 3
     two_sided: bool = False  # shade back faces too (open meshes, e.g. a body with its head removed)
 
+    mesh_background: str = "black"
+    identity_marker: str = "off"
+    marker_slots: tuple = ()
+
     @classmethod
     def from_dict(cls, data: dict | None) -> "RenderOptions":
         if not data:
             return cls()
         known = {f for f in cls.__dataclass_fields__}
-        if data.get("color_mode") == "per_person":
-            data = {**data, "color_mode": "gnm_studio"}
+        if data.get("color_mode") == "per_person":  # the multi-person training look: palettes under the soft key light
+            data = {**data, "color_mode": "silky_blue"}
         return cls(**{k: v for k, v in data.items() if k in known})
 
     def key(self) -> str:
@@ -228,7 +232,7 @@ def _hue(rgb) -> float:
     return colorsys.rgb_to_hsv(*srgb)[0]
 
 
-def person_look_colors(topology: "MeshTopology", k: int, opts: "RenderOptions", *, per_person=False) -> np.ndarray:
+def person_look_colors(topology: "MeshTopology", k: int, opts: "RenderOptions") -> np.ndarray:
     """Person k in the chosen look with that person's own hue: the look's shading and lightness stay, the hue turns
     to the person's (person 1 keeps the original look). Neutral parts (teeth, scleras,
     pupils) keep their colors. flat_gray takes a light tint of the person's color; gnm_studio, regions and normals stay as they
@@ -236,7 +240,7 @@ def person_look_colors(topology: "MeshTopology", k: int, opts: "RenderOptions", 
     import colorsys
 
     base = topology.vertex_colors(opts).astype(np.float32)
-    if opts.color_mode in ("regions", "normals") or (opts.color_mode == "gnm_studio" and not per_person):
+    if opts.color_mode in ("regions", "normals", "gnm_studio"):
         return base
     pal = PERSON_PALETTES[k % len(PERSON_PALETTES)]
     if opts.color_mode == "flat_gray":
@@ -378,6 +382,38 @@ def _gaussian_kernel(s: int, device, dtype) -> torch.Tensor:
     return k / k.sum()
 
 
+def _mark_heads(image, owners, slots, mode):
+    import cv2
+    for i, slot in enumerate(slots, 1):
+        mask = (owners == i).astype(np.uint8)
+        x, y, w, h = cv2.boundingRect(mask)
+        if min(w, h) < 6:
+            continue
+        if mode == "edge":
+            radius = max(1, min(6, round(min(w, h) * .022)))
+            inside = cv2.erode(mask, np.ones((2*radius+1, 2*radius+1), np.uint8))
+            image[mask != inside] = (255, 215, 0) if slot == 1 else (255, 45, 45)
+        elif mode == "numbering":
+            # Keep the digit inside the visible upper head, even during overlap.
+            region = mask[y:y+h, x:x+w]
+            dist = cv2.distanceTransform(np.pad(region, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+            row = int(h * .24)
+            col = int(np.argmax(dist[row]))
+            size = int(min(dist[row, col] * 1.45, min(w,h) * .19, 84))
+            if size < 7:
+                continue
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            stroke = max(1, size // 7)
+            scale = cv2.getFontScaleFromHeight(font, size, stroke)
+            (tw, th), _ = cv2.getTextSize(str(slot), font, scale, stroke)
+            pt = (col - tw//2, row + th//2)
+            tile = image[y:y+h, x:x+w]
+            tmp = tile.copy()
+            for color, thickness in [((0,0,0), stroke+max(2,stroke)), ((255,255,255), stroke)]:
+                cv2.putText(tmp, str(slot), pt, font, scale, color, thickness, cv2.LINE_AA)
+            np.copyto(tile, tmp, where=region[...,None].astype(bool))
+
+
 class GNMRenderer:
     """Batched GPU renderer for posed GNM meshes in OpenCV camera space."""
 
@@ -465,6 +501,7 @@ class GNMRenderer:
         progress=None,
         chunk: int | None = None,
         principal: tuple[float, float] | None = None,
+        vertices_per_head: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Renders (T, V, 3) camera-space vertices to uint8 (mesh_only, overlay).
 
@@ -567,7 +604,19 @@ class GNMRenderer:
             tint_k = 0.0 if (self.opts.color_mode in ("normals", "gnm_studio") or self.tex is not None or self.ambient > 0) else 0.09
             lin = (img[..., :3] + tint_k * alpha * tint).clamp(0, 1)
             rgb8 = (lin.pow(1.0 / 2.2) * 255.0).clamp(0, 255).to(torch.uint8).float()
-            mesh_out[t0:t0 + B] = (rgb8 * alpha).clamp(0, 255).to(torch.uint8).cpu()
+            mesh_rgb = rgb8 * alpha
+            fill = {"white": 255, "gray": 128}.get(self.opts.mesh_background, 0)
+            if fill:
+                mesh_rgb = mesh_rgb + fill * (1 - alpha)
+            mesh_out[t0:t0 + B] = mesh_rgb.clamp(0, 255).to(torch.uint8).cpu()
+            if vertices_per_head and self.opts.identity_marker != "off":
+                # Sample the depth buffer's visible triangle at each pixel center.
+                def centers(t):
+                    return t.view(B, Hs, Ws)[:, cx_off::s, cx_off::s][:, :height, :width]
+                owners = (self.tris[centers(gid) % nF, 0] // vertices_per_head + 1) * centers(hit)
+                slots = self.opts.marker_slots or tuple(range(1, v.shape[1] // vertices_per_head + 1))
+                for j, owner in enumerate(owners.byte().cpu().numpy()):
+                    _mark_heads(mesh_out[t0+j].numpy(), owner, slots, self.opts.identity_marker)
             if background is not None:
                 bg = background[t0:t0 + B].to(self.device).float()
                 over_out[t0:t0 + B] = (bg * (1 - alpha) + rgb8 * alpha).clamp(0, 255).to(torch.uint8).cpu()

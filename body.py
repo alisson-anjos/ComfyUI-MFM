@@ -88,3 +88,54 @@ def unified_topology(body_topo: MeshTopology, head_topo: MeshTopology, head_tri_
         uvs = np.concatenate([np.zeros((nb, 3, 2), np.float32), head_topo.triangle_uvs[head_tri_ids]])
         udims = np.concatenate([np.zeros(nb, np.int32), head_topo.triangle_udims[head_tri_ids]])
     return MeshTopology(triangles=tris, template=template, groups=groups, triangle_uvs=uvs, triangle_udims=udims)
+
+
+def match_bodies(pose_data: dict, heads: list, fx_head: float, W: int, H: int,
+                 max_dist: float = 0.12) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """For each GNM head (T, Vg, 3, camera space of the GNM fit at W x H), the SAM 3D Body detection whose MHR head
+    projects nearest to it on each frame. Returns per head: body vertices (T, Vm, 3), focal at W x H (T,), valid (T,).
+
+    A detection goes to at most one head per frame (nearest pairs first); pairs further apart than max_dist * W are
+    not matched. Frames without a match hold the nearest matched frame (valid False there)."""
+    canon = pose_data.get("canonical_colors") or {}
+    if canon.get("head_mask") is None:
+        raise ValueError("MFM: the SAM 3D Body data has no MHR head mask; update ComfyUI's SAM 3D Body nodes.")
+    hmask = np.asarray(canon["head_mask"], bool)
+    Hm, Wm = pose_data["image_size"]
+    if abs(Wm / Hm - W / H) > 0.02:
+        raise ValueError(f"MFM: SAM 3D Body ran on {Wm}x{Hm} but the GNM fit is {W}x{H}; use the same video.")
+    k = W / float(Wm)
+    frames = pose_data["frames"]
+    T = min(len(frames), len(heads[0]))
+    n_v = int(np.asarray(pose_data["faces"]).max()) + 1
+    out = [(np.zeros((T, n_v, 3), np.float32), np.ones(T, np.float32), np.zeros(T, bool)) for _ in heads]
+
+    def proj(c, f):
+        return np.array([W / 2 + f * c[0] / c[2], H / 2 + f * c[1] / c[2]])
+
+    for t in range(T):
+        dets = []
+        for p in frames[t] or []:
+            v = np.asarray(p["pred_vertices"], np.float32).reshape(-1, 3) + np.asarray(p["pred_cam_t"], np.float32).reshape(3)
+            f = float(np.asarray(p.get("focal_length", 5000.0)).reshape(-1)[0]) * k
+            dets.append((v, f, proj(v[hmask].mean(0), f)))
+        targets = []
+        for j, h in enumerate(heads):
+            hv = h[t]
+            if np.ptp(hv, axis=0).max() < 1e-6:  # hidden head (collapsed to one point)
+                continue
+            targets.append((j, proj(hv.mean(0), fx_head)))
+        pairs = sorted((np.linalg.norm(c - pc), j, i) for j, c in targets for i, (_, _, pc) in enumerate(dets))
+        used_h, used_d = set(), set()
+        for dist, j, i in pairs:
+            if j in used_h or i in used_d or dist > max_dist * W:
+                continue
+            used_h.add(j); used_d.add(i)
+            out[j][0][t], out[j][1][t], out[j][2][t] = dets[i][0], dets[i][1], True
+    for verts, focal, valid in out:
+        if valid.any():
+            idx = np.where(valid)[0]
+            for t in np.where(~valid)[0]:
+                j = idx[np.argmin(np.abs(idx - t))]
+                verts[t], focal[t] = verts[j], focal[j]
+    return out

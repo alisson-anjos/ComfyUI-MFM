@@ -750,8 +750,7 @@ class MFM_GNMFaceEditor:
                     raise ValueError("People must have the same frame size and duration.")
                 sess.frames, sess.frames_full = sessions[0].frames, sessions[0].frames_full
             if (options or {}).get("color_mode") == "per_person":
-                sess.vertex_colors = mfm_render.person_look_colors(
-                    _topology(), part.get("slot", i), _opts(options), per_person=True)
+                sess.vertex_colors = mfm_render.person_vertex_colors(_topology(), part.get("slot", i))
             sess.edits_text = json.dumps(tracks.get(str(i+1), {}))
             sess.person_count = len(parts)
             sessions.append(sess)
@@ -1611,14 +1610,16 @@ class MFM_GNMExtractMultiPerson:
                 "identity_mode": (["original", "clean_prior"], {"default": "original", "tooltip": "Head shape of the meshes. original: each person's fitted head. clean_prior: a random synthetic head (nose, jaw, lips, brows) with the same motion, kept at the fitted face's size and place so it still covers the face, so the generated face follows the reference pictures and not the shape of the people in the video (the Face Motion LoRA was trained with both)."}),
                 "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "clean_prior: how far the head is from the average head (0 = average, 0.8 = natural variety)."}),
                 "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647, "tooltip": "clean_prior: which random head. Person k uses prior_seed + k - 1."}),
+                "mhr_pose_data": ("MHR_POSE_DATA", {"tooltip": "Optional: Run SAM3D Body Prediction on the same video. Each person then gets the full MHR body with the GNM head on it, all in one mesh (one depth buffer: hands in front of faces and people in front of each other are drawn right). Bodies are matched to heads on every frame by where their heads are."}),
+                "body_neck_cut": ("FLOAT", {"default": 1.60, "min": 1.40, "max": 1.70, "step": 0.01, "tooltip": "With mhr_pose_data: height (rest-pose metres) above which the MHR head is removed. Raise it if a gap shows between the GNM head and the body."}),
             },
         }
 
     def extract(self, images, fps, max_people, cal_steps, temp_steps, max_width, fast_landmarks,
                 keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0,
                 person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True,
-                identity_mode="original", prior_std=0.80, prior_seed=42, person_masks=None, person_colors=False, person_hues=False,
-                frames_work=None, progress=None):
+                identity_mode="original", prior_std=0.80, prior_seed=42, mhr_pose_data=None, body_neck_cut=1.60,
+                person_masks=None, person_colors=False, person_hues=False, frames_work=None, progress=None):
         """`person_masks` (Python callers, e.g. the Mesh Picker): up to 4 masks instead of person_1/2_mask.
         `person_colors`: each person in its own palette (blue, red, green, gold) instead of the color_mode.
         `person_hues`: tint silky_blue or flat_gray by person. Studio blue stays uniform."""
@@ -1645,7 +1646,11 @@ class MFM_GNMExtractMultiPerson:
         d = np.load(paths[0])
         fx = float(d["intrinsics"][0, 0])
         opts = _opts(render_options)
-        mo, ov = _draw_people(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues)
+        if mhr_pose_data is not None:
+            mo, ov = _draw_people_with_bodies(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues,
+                                              mhr_pose_data, float(body_neck_cut))
+        else:
+            mo, ov = _draw_people(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues)
         progress(1.0)
         people = {"npz_paths": [str(p) for p in paths], "colors": [mfm_render.PERSON_PALETTES[k % 4]["name"] for k in range(len(paths))],
                   "present": [np.load(p)["present"].astype(bool).tolist() if "present" in np.load(p).files else None for p in paths]}
@@ -1658,24 +1663,79 @@ class MFM_GNMExtractMultiPerson:
         return (_uint8_to_tensor(mo[:T_out]), _uint8_to_tensor(ov[:T_out]), people, len(paths))
 
 
+def _people_head_colors(topo1, n, opts, person_colors, person_hues):
+    """(opts, per-person (V, 3) linear colors or None) exactly as _draw_people colors the heads."""
+    if person_colors:
+        # Person k in palette k under the soft key light: the look of the multi-person training guides.
+        opts = dataclasses.replace(opts, color_mode="silky_blue")
+        return opts, [mfm_render.person_vertex_colors(topo1, k) for k in range(n)]
+    if opts.color_mode == "gnm_studio":
+        return opts, None
+    if person_hues:  # one hue per person for silky_blue and flat_gray
+        return opts, [mfm_render.person_look_colors(topo1, k, opts) for k in range(n)]
+    return opts, [topo1.vertex_colors(opts)] * n
+
+
+def _draw_people_with_bodies(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues, pose_data, neck_cut):
+    """Every person as one mesh: the MHR body (SAM 3D Body) without its head + the GNM head cut at the jaw, in the
+    body's camera. All people share one depth buffer and one focal per frame (person 1's)."""
+    from . import body
+
+    head_topo = _topology()
+    n = len(verts)
+    opts, cols = _people_head_colors(head_topo, n, opts, person_colors, person_hues)
+    if cols is None:
+        cols = [head_topo.vertex_colors(opts)] * n
+    hmask = np.asarray(pose_data["canonical_colors"]["head_mask"], bool) if (pose_data.get("canonical_colors") or {}).get("head_mask") is not None else None
+    tracks = body.match_bodies(pose_data, verts, fx, W_s, H_s)
+    body_topo = body.body_topology(pose_data, drop_head=True, neck_cut=neck_cut)
+    ids = head_topo.select_triangle_ids(dataclasses.replace(opts, head_cut="jaw"))
+    utopo1 = body.unified_topology(body_topo, head_topo, ids)
+    vm = len(body_topo.template)
+    T = len(tracks[0][0])
+    F = tracks[0][1].copy()
+    blocks, vcol = [], []
+    for j, (bv, bf, valid) in enumerate(tracks):
+        head = body.head_into_body_camera(verts[j][:T], fx, bv, bf, hmask)
+        both = np.concatenate([bv, head], axis=1)
+        both[..., 2] *= (F / bf)[:, None]  # person j drawn with focal F: same projection
+        gone = ~valid | (np.ptp(verts[j][:T], axis=1).max(axis=1) < 1e-6)
+        both[gone] = both[gone].mean(axis=1, keepdims=True)
+        blocks.append(both)
+        if person_colors:
+            skin = mfm_render.PERSON_PALETTES[j % len(mfm_render.PERSON_PALETTES)]["skin"]
+        else:
+            skin = np.median(cols[j][head_topo._group("skin")], axis=0)
+        vcol.append(np.concatenate([np.tile(np.asarray(skin, np.float32), (vm, 1)), np.asarray(cols[j], np.float32)]))
+    topo = mfm_render.repeat_topology(utopo1, n)
+    uo = dataclasses.replace(opts, head_cut="head_and_neck", two_sided=True)
+    mm = _comfy_mm()
+    dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    r = mfm_render.GNMRenderer(topo, uo, dev, vertex_colors=np.concatenate(vcol))
+    allv = np.concatenate(blocks, axis=1).astype(np.float32)
+    mo = torch.empty((T, H_s, W_s, 3), dtype=torch.uint8)
+    ov = torch.empty((T, H_s, W_s, 3), dtype=torch.uint8) if frames_work is not None else None
+    keys = np.round(F, 2)
+    for f in np.unique(keys):
+        idx = np.where(keys == f)[0]
+        bg = torch.from_numpy(frames_work[idx]) if frames_work is not None else None
+        m, o = r.render(torch.from_numpy(allv[idx]), float(f), W_s, H_s, bg, vertices_per_head=len(utopo1.template))
+        mo[idx] = m
+        if ov is not None:
+            ov[idx] = o
+    return mo, (ov if ov is not None else mo)
+
+
 def _draw_people(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues):
     topo1 = _topology()
     mm = _comfy_mm()
     dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     topo = mfm_render.repeat_topology(topo1, len(verts))
-    if person_colors:
-        opts = dataclasses.replace(opts, color_mode="gnm_studio")
-        vcol = np.concatenate([mfm_render.person_look_colors(topo1, k, opts, per_person=True)
-                               for k in range(len(verts))], axis=0)
-    elif opts.color_mode == "gnm_studio":
-        vcol = None
-    elif person_hues:  # one hue per person for silky_blue and flat_gray
-        vcol = np.concatenate([mfm_render.person_look_colors(topo1, k, opts) for k in range(len(verts))], axis=0)
-    else:  # every person in the Mesh Options color_mode (gnm_studio for Face Motion V3 512)
-        vcol = np.tile(topo1.vertex_colors(opts), (len(verts), 1))
+    opts, cols = _people_head_colors(topo1, len(verts), opts, person_colors, person_hues)
+    vcol = None if cols is None else np.concatenate(cols, axis=0)
     r = mfm_render.GNMRenderer(topo, opts, dev, vertex_colors=vcol)
     allv = torch.from_numpy(np.concatenate(verts, axis=1))
-    mo, ov = r.render(allv, fx, W_s, H_s, torch.from_numpy(frames_work) if frames_work is not None else None)
+    mo, ov = r.render(allv, fx, W_s, H_s, torch.from_numpy(frames_work) if frames_work is not None else None, vertices_per_head=len(topo1.template))
     return mo, ov if ov is not None else mo
 
 
@@ -1825,6 +1885,84 @@ class MFM_KeyFrames:
         return (frames, ",".join(str(i) for i in idx))
 
 
+class MFM_MarkerCaption:
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "bind"
+    RETURN_TYPES = ("STRING",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"caption": ("STRING", {"forceInput": True}), "people": ("MFM_PEOPLE",)},
+                "optional": {"reference_count": ("INT", {"forceInput": True, "tooltip": "How many reference pictures there are (MFM Reference Pictures count). With 1, the caption keeps only <Subject 1> / <Picture 1>: a second subject the VLM saw in the guide is folded into <Subject 1>, and its definition is removed."})}}
+
+    @staticmethod
+    def one_subject(caption: str) -> str:
+        """Only <Subject 1>: drop the <Subject 2> / <Picture 2> definition and fold <Subject 2> into <Subject 1>."""
+        import re
+        sections = re.split(r"(?i)(?=detailed_description:)", caption, maxsplit=1)
+        head = sections[0]
+        out = []
+        for line in head.split("\n"):
+            if re.search(r"<(?:Subject|Picture) 2>", line):
+                parts = re.split(r"(?<=[.!?])\s+(?=<Subject \d>)", line)
+                kept = [x for x in parts if not re.search(r"<(?:Subject|Picture) 2>", x)]
+                line = " ".join(kept)
+            out.append(line)
+        sections[0] = "\n".join(out)
+        if len(sections) > 1:
+            body = sections[1].replace("<Subject 2>", "<Subject 1>").replace("(S2)", "(S1)")
+            body = re.sub(r"<Subject 1> and <Subject 1>", "<Subject 1>", body)
+            sections[1] = body
+        return "".join(sections)
+
+    def bind(self, caption, people, reference_count=None):
+        import re
+        if reference_count is not None and int(reference_count) == 1:
+            caption = self.one_subject(caption)
+        mode = people.get("identity_marker", "off")
+        slots = people.get("marker_slots", ())
+        mapping = {}
+        for slot in slots:
+            if mode == "numbering":
+                mapping[slot] = f"the head mesh marked with the number {slot}"
+            elif mode == "edge":
+                color = "yellow" if slot == 1 else "red"
+                mapping[slot] = f"the head mesh with the {color} outline"
+        def replace(m):
+            tag = m[1]
+            target = mapping.get(int(m[2]))
+            return tag + (", following " + target if target else "")
+        # Restrict edits to subject definitions, preserving dialogue and shot text.
+        sections = re.split(r"(?i)(?=detailed_description:)", caption, maxsplit=1)
+        sections[0] = re.sub(r"(<Picture ([12])>)(?:, following the (?:(?:blue|red) head mesh|head mesh (?:marked with the number [12]|with the (?:yellow|red) outline)))?(?=\s*[.;]|\s*$)", replace, sections[0], flags=re.I|re.M)
+        return ("".join(sections),)
+
+
+class MFM_ReferenceBackground:
+    """Replace the background of a reference photo while preserving its framing."""
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "apply"
+    RETURN_TYPES = ("IMAGE",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "image": ("IMAGE",),
+            "bg_model": ("BACKGROUND_REMOVAL", {"lazy": True}),
+            "background": (["white", "black", "original"], {"tooltip": "Select original to skip segmentation. White and black preserve the framing and soft edges of the subject."}),
+        }}
+
+    def check_lazy_status(self, image, background, bg_model=None):
+        return ["bg_model"] if background != "original" and bg_model is None else []
+
+    def apply(self, image, background, bg_model=None):
+        if background == "original":
+            return (image,)
+        rgb = image[..., :3]
+        mask = bg_model.encode_image(rgb).to(rgb).unsqueeze(-1).clamp(0, 1)
+        return (torch.lerp(torch.full_like(rgb, float(background == "white")), rgb, mask),)
+
+
 class MFM_ReferencePictures:
     """One or two reference pictures -> one batch (letterboxed to a common size) for a VLM, plus the count."""
 
@@ -1874,6 +2012,8 @@ NODE_CLASS_MAPPINGS = {
     "MFM_GNMBakeTexture": MFM_GNMBakeTexture,
     "MFM_BodyHeadMerge": MFM_BodyHeadMerge,
     "MFM_GNMExtractMultiPerson": MFM_GNMExtractMultiPerson,
+    "MFM_MarkerCaption": MFM_MarkerCaption,
+    "MFM_ReferenceBackground": MFM_ReferenceBackground,
     "MFM_ReferencePictures": MFM_ReferencePictures,
     "MFM_KeyFrames": MFM_KeyFrames,
     "MFM_GNMFaceEditor": MFM_GNMFaceEditor,
@@ -1895,6 +2035,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MFM_GNMBakeTexture": "MFM GNM v4 Bake Face Texture (textured mesh)",
     "MFM_BodyHeadMerge": "MFM Body (SAM 3D Body / MHR) + GNM Head",
     "MFM_GNMExtractMultiPerson": "MFM GNM v4 Extract Multi-Person (head meshes)",
+    "MFM_MarkerCaption": "MFM Mesh Marker Caption",
+    "MFM_ReferenceBackground": "MFM Reference Background",
     "MFM_ReferencePictures": "MFM Reference Pictures (1-2, for the VLM)",
     "MFM_KeyFrames": "MFM Key Frames (for the VLM)",
     "MFM_GNMFaceEditor": "MFM Face Editor (3D, every GNM parameter)",

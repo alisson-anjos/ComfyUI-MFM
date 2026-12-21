@@ -98,10 +98,46 @@ def _landmark_model(num_threads: int | None = None):
     )
 
 
+def _log_downloads() -> None:
+    """Print every model file the GNM library downloads on first use (ComfyUI logs the worker's [MFM] lines)."""
+    if _MODELS_CACHE.get("_download_log"):
+        return
+    _MODELS_CACHE["_download_log"] = True
+
+    def wrap(module, name):
+        orig = getattr(module, name, None)
+        if orig is None:
+            return
+
+        def download(url, destination, *a, **k):
+            print(f"[MFM] Downloading a GNM v4 model (first use, once): {url} -> {destination}", flush=True)
+            t0 = time.time()
+            out = orig(url, destination, *a, **k)
+            try:
+                mb = os.path.getsize(str(destination)) / 2**20
+            except OSError:
+                mb = 0.0
+            print(f"[MFM] Downloaded {os.path.basename(str(destination))} ({mb:.0f} MB) in {time.time() - t0:.0f}s", flush=True)
+            return out
+
+        setattr(module, name, download)
+
+    try:
+        from gnm.prediction.models import checkpoint_staging
+        from gnm.shape.oss_data_loaders import oss_data_loaders
+
+        wrap(checkpoint_staging, "download_file")
+        wrap(oss_data_loaders, "_download_file")
+    except Exception as e:  # logging only: never block the models
+        print(f"[MFM] (download log unavailable: {e})", flush=True)
+
+
 def _get_models(need_extract: bool = True):
     """Load (and keep, in daemon mode) the GNM v4 models."""
     from gnm.prediction import gnm_loader
     from gnm.shape import gnm_jax, gnm_numpy
+
+    _log_downloads()
 
     if "gnm_np" not in _MODELS_CACHE:
         gnm_np = gnm_loader.load_gnm_from_remote(
