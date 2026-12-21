@@ -919,7 +919,7 @@ class MFM_MeshPicker:
                 "selection": ("STRING", {"default": "{}", "multiline": False}),
             },
             "optional": {
-                "unload_model": ("BOOLEAN", {"default": True, "tooltip": "Free the picker's model from VRAM after a normal run (Load frames and Track keep it, for clicking). Tracks are cached (also on disk), so running the workflow again does not segment again."}),
+                "unload_model": ("BOOLEAN", {"default": True, "tooltip": "SAM 3.1 / Super SAM only (finding and tracking the people). Free the picker's model from VRAM after a normal run (Load frames and Track keep it, for clicking). Tracks are cached (also on disk), so running the workflow again does not segment again."}),
                 "super_sam_pipe": ("SUPER_SAM_PIPE", {"tooltip": "Optional: a Super SAM loaded elsewhere in the workflow (shares it, sam_model is ignored)."}),
                 **opt,
                 "mesh_background": (["black", "white", "gray"], {"default": "black", "tooltip": "Background of mesh_only. Keep black for Face Motion V3 512. The overlay and merged tracks keep their own backgrounds."}),

@@ -1421,7 +1421,7 @@ class MFM_BodyHeadMerge:
                 "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
                 "expression_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.5, "step": 0.05}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "GNM v4 only (landmarks, GMR, JAX fitter in the GNM worker). ON: keeps the worker alive between runs, so the next run skips reloading the models and recompiling the fitter. OFF: stops it after the run to free its RAM/VRAM. The picker's SAM model is controlled by unload_model."}),
                 "neck_from": (["mhr", "gnm"], {"default": "mhr", "tooltip": "mhr: the GNM head is cut along the jaw and the MHR neck meets it (cleanest seam). gnm: keeps the head cut from Mesh Options (the GNM neck stub)."}),
                 "neck_cut": ("FLOAT", {"default": 1.60, "min": 1.40, "max": 1.70, "step": 0.01, "tooltip": "Height (rest-pose metres) above which the MHR head is removed. Lower = less MHR neck; raise it if a gap shows between the GNM head and the body."}),
             },
@@ -1597,7 +1597,7 @@ class MFM_GNMExtractMultiPerson:
                 "temp_steps": ("INT", {"default": 200, "min": 50, "max": 1200, "step": 50}),
                 "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64}),
                 "fast_landmarks": ("BOOLEAN", {"default": True}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "GNM v4 only (landmarks, GMR, JAX fitter in the GNM worker). ON: keeps the worker alive between runs, so the next run skips reloading the models and recompiling the fitter. OFF: stops it after the run to free its RAM/VRAM. The picker's SAM model is controlled by unload_model."}),
             },
             "optional": {
                 "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Connect Mesh Options to set the style for all heads. For Face Motion V3 512, use gnm_studio even with multiple people."}),
