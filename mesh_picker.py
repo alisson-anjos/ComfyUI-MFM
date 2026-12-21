@@ -242,26 +242,8 @@ def load_engine(name: str) -> dict:
     return eng
 
 
-_ROUTE = threading.local()   # set while a panel (HTTP) request runs in an executor thread
-
-
-def _queue_busy() -> bool:
-    try:
-        from server import PromptServer
-
-        return bool(PromptServer.instance.prompt_queue.get_current_queue_volatile()[0])
-    except Exception:
-        return False
-
-
 def engine(sess: dict) -> dict:
-    """The session's model, loaded only when something needs it (a run with every track cached loads nothing).
-
-    A panel request does not run the model while ComfyUI executes a workflow: two threads on the GPU at once (e.g.
-    SAM from the panel while a VLM generates) can crash the whole process."""
-    if getattr(_ROUTE, "active", False) and _queue_busy():
-        raise RuntimeError("ComfyUI is running a workflow. The picker panel waits for the queue to finish; "
-                           "click again when it is idle (cached frames and tracks still show).")
+    """The session's model, loaded only when something needs it (a run with every track cached loads nothing)."""
     if sess.get("ext") is not None:
         return sess["ext"]
     return load_engine(sess["model"])
@@ -1031,12 +1013,8 @@ def register_routes() -> None:
         f = max(0, min(sess["frames"].shape[0] - 1, int(body.get("frame", 0))))
 
         def job():
-            _ROUTE.active = True
-            try:
-                with sess["lock"]:
-                    return work(sess, f, body)
-            finally:
-                _ROUTE.active = False
+            with sess["lock"]:
+                return work(sess, f, body)
 
         try:
             out = await asyncio.get_running_loop().run_in_executor(None, job)
