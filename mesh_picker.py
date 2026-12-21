@@ -557,4 +557,4 @@ def register_routes() -> None:
 
 
 NODE_CLASS_MAPPINGS = {"MFM_MeshPicker": MFM_MeshPicker}
-NODE_DISPLAY_NAME_MAPPINGS = {"MFM_MeshPicker": "MFM Mesh Picker (Super SAM, multi-person)"}
+NODE_DISPLAY_NAME_MAPPINGS = {"MFM_MeshPicker": "MFM Mesh Picker (Super SAM, 2 people)"}

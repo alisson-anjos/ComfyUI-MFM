@@ -1725,7 +1725,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MFM_GNMExtractMultiPerson": "MFM GNM v4 Extract Multi-Person (color-coded meshes)",
     "MFM_ReferencePictures": "MFM Reference Pictures (1-2, for the VLM)",
     "MFM_KeyFrames": "MFM Key Frames (for the VLM)",
-    "MFM_GNMFaceEditor": "MFM GNM v4 Face Editor (drag points, keyframes)",
+    "MFM_GNMFaceEditor": "MFM Face Editor (3D, every GNM parameter)",
     "MFM_FaceTools": "MFM Face Tools (for the VLM agent)",
     "MFM_VLMAgent": "MFM VLM Agent (auto-refine the mesh)",
 }

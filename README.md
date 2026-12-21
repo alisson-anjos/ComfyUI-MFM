@@ -133,7 +133,7 @@ For one or several people in one video.
 
 `identity_mode = clean_prior` gives every person a random synthetic head (`prior_seed`, `prior_std`; person k uses `prior_seed + k - 1`) with the same motion. The generated faces then follow the reference pictures instead of the nose and face shape of the people in the video.
 
-### MFM GNM v4 Face Editor (`MFM_GNMFaceEditor`)
+### MFM Face Editor (`MFM_GNMFaceEditor`)
 
 Edit a fitted clip by hand, frame by frame, with every parameter GNM has. The fitter only follows the landmarks it detects. It never sees the tongue, for example, so a tongue sticking out stays inside the mouth. Connect `mfm_params` (and the original `images`) and press **▶ Load** on the node. Load runs only this node (and the fit feeding it), so the editor opens inside the node without rendering the clip. **⤢ Full** opens the same editor full screen (Esc to go back), and **↻ Reload** picks up a new video, fit or options.
 
