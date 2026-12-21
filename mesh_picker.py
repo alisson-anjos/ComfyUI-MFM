@@ -108,6 +108,58 @@ def _supersam():
     return cls, sys.modules[cls.__module__]
 
 
+DEFAULT_MODEL = "supersam_molmo3_4b_int8_convrot.safetensors"
+SUPERSAM_URL = "https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors"
+_ENGINES: "OrderedDict[str, dict]" = OrderedDict()   # loaded models, by checkpoint name (kept between runs)
+
+
+def model_choices() -> list[str]:
+    """Super SAM checkpoints first (the default on top), then plain SAM 3.1 ones, from models/checkpoints."""
+    import folder_paths
+
+    names = [n for n in folder_paths.get_filename_list("checkpoints") if "sam3" in n.lower() or "supersam" in n.lower()]
+    names.sort(key=lambda n: (0 if n.endswith(DEFAULT_MODEL) else 1 if "supersam" in n.lower() else 2, n.lower()))
+    return names if any(n.endswith(DEFAULT_MODEL) for n in names) else [DEFAULT_MODEL, *names]
+
+
+def is_supersam(name: str) -> bool:
+    return "supersam" in os.path.basename(name).lower()
+
+
+def load_engine(name: str) -> dict:
+    """{"kind": "supersam", "pipe"} for a Super SAM checkpoint (needs the SuperSAM nodes), else ComfyUI's own SAM 3.1:
+    {"kind": "sam31", "model", "clip"}. One model at a time stays loaded."""
+    import folder_paths
+
+    if name in _ENGINES:
+        _ENGINES.move_to_end(name)
+        return _ENGINES[name]
+    path = folder_paths.get_full_path("checkpoints", name)
+    if path is None:
+        hint = f" Download it into models/checkpoints: {SUPERSAM_URL}" if name.endswith(DEFAULT_MODEL) else ""
+        raise RuntimeError(f"MFM Mesh Picker: {name} is not in models/checkpoints.{hint}")
+    _ENGINES.clear()   # one model in memory
+    if is_supersam(name):
+        import nodes as comfy_nodes
+
+        loader = comfy_nodes.NODE_CLASS_MAPPINGS.get("H3SuperSAMUnifiedLoader")
+        if loader is None:
+            raise RuntimeError("MFM Mesh Picker: Super SAM checkpoints need the SuperSAM nodes "
+                               "(https://github.com/alisson-anjos/SuperSAM). Without them, pick a SAM 3.1 checkpoint "
+                               "(sam3.1_multiplex) in sam_model.")
+        eng = {"kind": "supersam", "pipe": loader().load(name, "auto")[0]}
+    else:
+        import comfy.sd
+
+        out = comfy.sd.load_checkpoint_guess_config(path, output_vae=False, output_clip=True,
+                                                    embedding_directory=folder_paths.get_folder_paths("embeddings"))
+        if out[0] is None or out[1] is None:
+            raise RuntimeError(f"MFM Mesh Picker: {name} is not a SAM 3.1 checkpoint (no model or text encoder in it)")
+        eng = {"kind": "sam31", "model": out[0], "clip": out[1]}
+    _ENGINES[name] = eng
+    return eng
+
+
 def _frame_tensor(sess: dict, f: int) -> torch.Tensor:
     return torch.from_numpy(sess["frames"][f]).float().div(255.0)[None]
 
@@ -117,12 +169,22 @@ def candidates(sess: dict, f: int) -> list[tuple[float, np.ndarray]]:
     cache = sess["cands"]
     if f in cache:
         return cache[f]
-    cls, _ = _supersam()
+    eng = sess["engine"]
     inst: list = []
-    with torch.inference_mode():
-        cls().segment(super_sam_pipe=sess["pipe"], images=_frame_tensor(sess, f), prompt=sess["prompt"],
-                      confidence_threshold=sess["threshold"], isolate_top_instance=False, ref_priority=0.0,
-                      offload_after_run=False, temporal_tracking=False, instances=inst)
+    if eng["kind"] == "supersam":
+        cls, _ = _supersam()
+        with torch.inference_mode():
+            cls().segment(super_sam_pipe=eng["pipe"], images=_frame_tensor(sess, f), prompt=sess["prompt"],
+                          confidence_threshold=sess["threshold"], isolate_top_instance=False, ref_priority=0.0,
+                          offload_after_run=False, temporal_tracking=False, instances=inst)
+    else:  # ComfyUI's SAM 3.1: text detection, every instance of each comma-separated prompt
+        from comfy_extras.nodes_sam3 import SAM3_Detect
+
+        with torch.inference_mode():
+            masks, boxes = SAM3_Detect.execute(model=eng["model"], image=_frame_tensor(sess, f), conditioning=_text_cond(sess),
+                                               threshold=sess["threshold"], refine_iterations=2, individual_masks=True).args
+        scores = [b.get("score", 1.0) for b in (boxes[0] if boxes else [])]
+        inst = [[(scores[i] if i < len(scores) else 1.0, (masks[i] > 0.5).cpu()) for i in range(masks.shape[0])]]
     found: list[tuple[float, np.ndarray]] = []
     for score, m in sorted(inst[0] if inst else [], key=lambda x: -float(x[0])):
         m = m.numpy().astype(bool)
@@ -134,10 +196,24 @@ def candidates(sess: dict, f: int) -> list[tuple[float, np.ndarray]]:
     return found
 
 
+def _text_cond(sess: dict):
+    """SAM 3.1 text conditioning for the prompt; each comma-separated part may find up to 8 objects."""
+    if sess.get("cond") is None:
+        clip = sess["engine"]["clip"]
+        parts = [p.strip() for p in sess["prompt"].split(",") if p.strip()] or ["person"]
+        text = ", ".join(p if ":" in p else f"{p}:8" for p in parts)
+        sess["cond"] = clip.encode_from_tokens_scheduled(clip.tokenize(text))
+    return sess["cond"]
+
+
 def _sam31(sess: dict):
+    """The SAM 3.1 that clicks points and tracks: ComfyUI's own, or the one inside the Super SAM checkpoint."""
+    eng = sess["engine"]
+    if eng["kind"] == "sam31":
+        return eng["model"]
     if sess.get("sam31") is None:
         _, mod = _supersam()
-        sess["sam31"] = mod._native_sam31_from_pipe(sess["pipe"])
+        sess["sam31"] = mod._native_sam31_from_pipe(eng["pipe"])
     return sess["sam31"]
 
 
@@ -247,19 +323,19 @@ def _video_key(images: torch.Tensor) -> str:
     return h.hexdigest()[:16]
 
 
-def session_for(images: torch.Tensor, pipe: dict, prompt: str, threshold: float) -> tuple[str, dict]:
-    sid = hashlib.sha1(f"{_video_key(images)}|{id(pipe)}|{prompt}|{threshold:.3f}".encode()).hexdigest()[:16]
+def session_for(images: torch.Tensor, engine: dict, prompt: str, threshold: float) -> tuple[str, dict]:
+    sid = hashlib.sha1(f"{_video_key(images)}|{id(engine)}|{prompt}|{threshold:.3f}".encode()).hexdigest()[:16]
     sess = _SESSIONS.get(sid)
     if sess is None:
         T, H, W = images.shape[:3]
         sc = min(1.0, VIEW_SIDE / max(H, W))
         size = (max(16, round(W * sc)), max(16, round(H * sc)))
-        sess = {"frames": _tensor_to_uint8(images[..., :3], size), "pipe": pipe, "prompt": prompt, "threshold": threshold,
-                "cands": {}, "points": {}, "tracks": {}, "sam31": None, "lock": threading.Lock(), "files": {}}
+        sess = {"frames": _tensor_to_uint8(images[..., :3], size), "engine": engine, "prompt": prompt, "threshold": threshold,
+                "cands": {}, "points": {}, "tracks": {}, "sam31": None, "cond": None, "lock": threading.Lock(), "files": {}}
         _SESSIONS[sid] = sess
         while len(_SESSIONS) > MAX_SESSIONS:
             _SESSIONS.popitem(last=False)
-    sess["pipe"] = pipe
+    sess["engine"] = engine
     _SESSIONS.move_to_end(sid)
     return sid, sess
 
@@ -448,23 +524,32 @@ class MFM_MeshPicker:
             "required": {
                 "images": req.pop("images"),
                 "fps": req.pop("fps"),
-                "super_sam_pipe": ("SUPER_SAM_PIPE", {"tooltip": "From Super SAM Unified Loader: finds the people on the frame you open and tracks them (its SAM 3.1)."}),
+                "sam_model": (model_choices(), {"default": DEFAULT_MODEL, "tooltip": "Finds, clicks and tracks the people. Super SAM (default, needs the SuperSAM nodes): Molmo-3 finds them, its SAM 3.1 tracks. A plain SAM 3.1 checkpoint (sam3.1_multiplex) works with ComfyUI alone. Loaded once and kept."}),
                 "prompt": ("STRING", {"default": "person", "tooltip": "What Super SAM outlines to click (any language). Points pick anything else."}),
                 "threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.95, "step": 0.05, "tooltip": "Super SAM confidence for the clickable objects."}),
                 "color_mode": (["per_person", *mfm_render.COLOR_MODES], {"default": "per_person", "tooltip": "per_person: person 1 blue, person 2 red, so the mesh says which person is <Picture 1> / <Picture 2>. Any other mode draws both people in that look (it overrides the Mesh Options color_mode)."}),
                 **req,
                 "selection": ("STRING", {"default": "{}", "multiline": False}),
             },
-            "optional": opt,
+            "optional": {
+                "super_sam_pipe": ("SUPER_SAM_PIPE", {"tooltip": "Optional: a Super SAM loaded elsewhere in the workflow (shares it, sam_model is ignored)."}),
+                **opt,
+            },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
-    def pick(self, images, fps, super_sam_pipe, prompt, threshold, color_mode="per_person", selection="{}", unique_id=None, **kw):
+    def pick(self, images, fps, sam_model, prompt, threshold, color_mode="per_person", selection="{}", super_sam_pipe=None,
+             unique_id=None, **kw):
         status = _Status(unique_id)
         state = parse_state(selection)
         T = int(images.shape[0])
         status("loading the frames", 0.0)
-        sid, sess = session_for(images, super_sam_pipe, str(prompt).strip() or "person", float(threshold))
+        if super_sam_pipe is not None:
+            engine = _ENGINES.setdefault(f"pipe:{id(super_sam_pipe)}", {"kind": "supersam", "pipe": super_sam_pipe})
+        else:
+            status(f"loading {sam_model}", 0.0)
+            engine = load_engine(sam_model)
+        sid, sess = session_for(images, engine, str(prompt).strip() or "person", float(threshold))
         people = [k for k in range(1, MAX_PEOPLE + 1) if picks_of(state, k)]
         lines, tracks = [], {}
         with sess["lock"]:

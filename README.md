@@ -108,10 +108,15 @@ Draws the mesh over the head(s) of the original video. It handles several people
 
 ### MFM Mesh Picker (`MFM_MeshPicker`, Super SAM, two people)
 
-The multi-person extractor with manual picking, in one node, with a panel built like the BFS Video Segment Picker. Needs [SuperSAM](https://github.com/alisson-anjos/SuperSAM) (connect `Super SAM Unified Loader`). Up to two people: person 1 = **blue** mesh = `<Picture 1>`, person 2 = **red** = `<Picture 2>`.
+The multi-person extractor with manual picking, in one node, with a panel built like the BFS Video Segment Picker. Up to two people: person 1 = **blue** mesh = `<Picture 1>`, person 2 = **red** = `<Picture 2>`.
+
+The node loads its model itself (`sam_model`, from `models/checkpoints`, kept loaded between runs); no loader node is needed:
+- **Super SAM** (default, [`supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/blob/main/unified/supersam_molmo3_4b_int8_convrot.safetensors)): Molmo-3 finds the people, the SAM 3.1 inside the checkpoint segments and tracks them. Needs the [SuperSAM](https://github.com/alisson-anjos/SuperSAM) nodes installed.
+- **SAM 3.1** (`sam3.1_multiplex`): ComfyUI's own SAM 3.1 finds the people from the text `prompt`, segments and tracks them. Works with ComfyUI alone, no other node pack.
+- `super_sam_pipe` (optional) shares a Super SAM already loaded elsewhere in the workflow; `sam_model` is then ignored.
 
 1. Press **▶ Load frames** (runs only this node). The strip of frames and the whole-video scrubber fill in.
-2. Choose person 1 or 2 at the top, click a frame, then click that person. Super SAM outlines what it finds (`prompt`, default `person`): hover one to see it, click to pick it (click again to unpick). **📍 Points** makes an object from keep / exclude points (SAM 3.1) for anyone it missed.
+2. Choose person 1 or 2 at the top, click a frame, then click that person. The model outlines what it finds (`prompt`, default `person`): hover one to see it, click to pick it (click again to unpick). **📍 Points** makes an object from keep / exclude points (SAM 3.1) for anyone it missed.
 3. Press **↔ Track people**. Each pick is tracked with SAM 3.1's memory tracker forward and backward until halfway to that person's next pick, so people may enter and leave at any time.
    - The strip marks each frame for the active person: ✓ picked, ↔ tracked, ⚠ lost.
    - The scrubber shows the tracked people and red stretches where a person was lost. Click a stretch, or **＋ open this frame**, to pick the person there.

@@ -462,7 +462,7 @@ app.registerExtension({
                 h("canvas", { ref: canvasEl, onPointerdown: onPointer, onPointermove: onMove, onPointerleave: () => { hover.value = null; } }),
                 ...points.value.map((p, k) => h("div", { class: ["pt", p.label ? "pos" : "neg"], style: `left:${p.x * 100}%;top:${p.y * 100}%`, title: "click to remove",
                   onPointerdown: e => { e.stopPropagation(); points.value = points.value.filter((_, j) => j !== k); } })),
-              ]) : h("div", { class: "empty" }, run.value ? (segmenting ? "" : "Click a frame above.") : ["Connect the video and the Super SAM loader, then press ▶ Load frames.", h("br"),
+              ]) : h("div", { class: "empty" }, run.value ? (segmenting ? "" : "Click a frame above.") : ["Connect the video, pick the sam_model, then press ▶ Load frames.", h("br"),
                 "Pick person 1 (blue) and person 2 (red) on a frame; pick again where a person comes in or after a cut."]),
               hovered ? h("div", { class: "tip" }, `${hovered.id} · ${hovered.label}${hovered.score != null ? ` · ${hovered.score}` : ""} · click: ${ownerOf(f, hovered.id) === person.value ? "unpick" : `person ${person.value}`}`) : null,
               mode.value === "points" ? h("div", { class: "tip" }, "click = keep · right-click or shift+click = exclude · click a point to remove it") : null,
