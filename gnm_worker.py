@@ -83,17 +83,18 @@ def _num_threads() -> int:
 _MODELS_CACHE: dict = {}
 
 
-def _landmark_model(num_threads: int | None = None):
+def _landmark_model(num_threads: int | None = None, preset: str = "edge_xxs"):
     from gnm.prediction.models import catalog
     from gnm.prediction.predictors import landmarks
     from gnm.prediction.predictors.backends import tflite
     from gnm.shape import gnm_numpy
 
+    lm_preset = catalog.LandmarkModelPreset.VIT_LARGE if preset == "vit_large" else catalog.LandmarkModelPreset.EDGE_XXS
     kw = {"backend_options": tflite.TFLiteOptions(num_threads=num_threads)} if num_threads else {}
     return landmarks.LandmarkModel.from_remote(
         version=gnm_numpy.GNMMajorVersion.V4,
         variant=gnm_numpy.GNMVariant.HEAD,
-        preset=catalog.LandmarkModelPreset.EDGE_XXS,
+        preset=lm_preset,
         **kw,
     )
 
@@ -132,7 +133,7 @@ def _log_downloads() -> None:
         print(f"[MFM] (download log unavailable: {e})", flush=True)
 
 
-def _get_models(need_extract: bool = True):
+def _get_models(need_extract: bool = True, landmark_preset: str = "edge_xxs"):
     """Load (and keep, in daemon mode) the GNM v4 models."""
     from gnm.prediction import gnm_loader
     from gnm.shape import gnm_jax, gnm_numpy
@@ -150,6 +151,7 @@ def _get_models(need_extract: bool = True):
     if need_extract and "landmark_models" not in _MODELS_CACHE:
         from gnm.prediction.models import catalog
         from gnm.prediction.predictors import gmr
+        from gnm.prediction.predictors.backends import tflite
 
         # Several LiteRT instances: inference releases the GIL, so threads scale.
         n_inst = max(1, min(8, _num_threads() // 4))
@@ -165,8 +167,22 @@ def _get_models(need_extract: bool = True):
             variant=gnm_numpy.GNMVariant.HEAD,
             preset=catalog.GMRModelPreset.VIT_LARGE,
             signature="inference_with_camera_to_image",
+            backend_options=tflite.TFLiteOptions(num_threads=min(16, _num_threads())),
+        )
+
+    if need_extract and landmark_preset == "vit_large" and "landmark_model_vit_large" not in _MODELS_CACHE:
+        _progress(0.015, "loading GLR vit_large")
+        _MODELS_CACHE["landmark_model_vit_large"] = _landmark_model(
+            num_threads=min(16, _num_threads()), preset="vit_large"
         )
     return _MODELS_CACHE
+
+
+def _dense_landmark_model(m: dict, pool, landmark_preset: str):
+    """Single multi-threaded ViT-Large instance when requested, else parallel edge_xxs instances."""
+    if landmark_preset == "vit_large" and "landmark_model_vit_large" in m:
+        return m["landmark_model_vit_large"]
+    return _ParallelLandmarkModel(m["landmark_models"], pool)
 
 
 def _write_topology(gnm_np) -> None:
@@ -489,6 +505,112 @@ def _warmstart_identity_keyframes(gmr_model, observations, parameters, n_keys: i
     return observations, parameters.replace(gnm=updated_gnm)
 
 
+def _warmstart_gmr_full(
+    gmr_model,
+    observations,
+    parameters,
+    num_real: int,
+    batch_size: int = 32,
+    on_progress=None,
+):
+    """Per-frame GMR ViT-Large warm start for identity, all 383 expression dims (incl. tongue), and eye gaze.
+
+    Root head/neck rotations (joints 0..1) and translation are left untouched for GNMPnPInitializer
+    to solve right after against the newly initialized identity + expression geometry.
+    """
+    from gnm.prediction.fitter.processors import gmr as gmr_processor
+
+    image_uint8 = np.asarray(observations.image, dtype=np.uint8)
+    P, F, U = observations.num_people, observations.num_frames, observations.num_views
+    H, W = image_uint8.shape[3], image_uint8.shape[4]
+    image_uint8 = np.broadcast_to(image_uint8, (P, F, U, H, W, 3))
+
+    active_indices, active_rois = gmr_processor._collect_active_rois(
+        model=gmr_model,
+        boxes_entry=observations.boxes,
+        landmarks_entry=observations.landmarks,
+        num_people=P,
+        num_frames=F,
+        num_views=U,
+        image_width=W,
+        image_height=H,
+    )
+    if not active_rois:
+        return observations, parameters
+
+    # Skip padded bucket tail frames; copy the last active real frame onto them afterward.
+    real_pairs = [(idx, roi) for idx, roi in zip(active_indices, active_rois) if idx[1] < num_real]
+    if real_pairs:
+        sel_indices = [p[0] for p in real_pairs]
+        sel_rois = [p[1] for p in real_pairs]
+    else:
+        sel_indices = active_indices
+        sel_rois = active_rois
+
+    _, intrinsics_jnp = parameters.camera.get_opencv_matrices()
+    full_k = np.broadcast_to(np.asarray(intrinsics_jnp, dtype=np.float32), (P, F, U, 3, 3))
+
+    ids_chunks, expr_chunks, rot_chunks = [], [], []
+    total = len(sel_rois)
+    bs = max(1, int(batch_size))
+    for s in range(0, total, bs):
+        e = min(total, s + bs)
+        c_idx = sel_indices[s:e]
+        c_rois = sel_rois[s:e]
+        c_imgs = [image_uint8[p, f, u] for p, f, u in c_idx]
+        c_k = np.stack([full_k[p, f, u] for p, f, u in c_idx], axis=0)
+        pred = gmr_model.predict_from_rois(c_imgs, c_rois, camera_to_image=c_k)
+        ids_chunks.append(np.asarray(pred.identity, dtype=np.float32))
+        expr_chunks.append(np.asarray(pred.expression, dtype=np.float32))
+        rot_chunks.append(np.asarray(pred.rotations, dtype=np.float32))
+        if on_progress is not None:
+            on_progress(e / max(1, total))
+
+    pred_id = np.concatenate(ids_chunks, axis=0)
+    pred_expr = np.concatenate(expr_chunks, axis=0)
+    pred_rot = np.concatenate(rot_chunks, axis=0)
+
+    rms = np.sqrt(np.mean(pred_id ** 2, axis=-1, keepdims=True))
+    pred_id = pred_id * np.minimum(1.0, 1.5 / np.maximum(rms, 1e-8))
+    mean_id = pred_id.mean(axis=0).astype(np.float32)
+
+    gnm_p = parameters.gnm
+    cur_id = np.asarray(gnm_p.identity.value)
+    new_id = np.broadcast_to(mean_id, cur_id.shape).copy()
+
+    E = pred_expr.shape[-1]
+    J = pred_rot.shape[-2]
+    expr_pfu = np.broadcast_to(np.asarray(gnm_p.expression.value, dtype=np.float32), (P, F, U, E)).copy()
+    rot_pfu = np.broadcast_to(np.asarray(gnm_p.rotations.value, dtype=np.float32), (P, F, U, J, 3)).copy()
+    active_mask = np.zeros((P, F, U), dtype=bool)
+    last_real_by_pu: dict[tuple[int, int], int] = {}
+
+    for i, (p, f, u) in enumerate(sel_indices):
+        expr_pfu[p, f, u] = pred_expr[i]
+        if J > 2:
+            rot_pfu[p, f, u, 2:, :] = pred_rot[i, 2:, :]
+        active_mask[p, f, u] = True
+        if f < num_real:
+            key = (p, u)
+            if key not in last_real_by_pu or f > last_real_by_pu[key]:
+                last_real_by_pu[key] = f
+
+    if F > num_real:
+        for (p, u), last_f in last_real_by_pu.items():
+            expr_pfu[p, num_real:F, u] = expr_pfu[p, last_f : last_f + 1, u]
+            if J > 2:
+                rot_pfu[p, num_real:F, u, 2:, :] = rot_pfu[p, last_f : last_f + 1, u, 2:, :]
+            active_mask[p, num_real:F, u] = True
+
+    active_mask_jnp = jnp.asarray(active_mask, dtype=bool)
+    updated_gnm = gnm_p.replace(
+        identity=gnm_p.identity.replace(value=jnp.asarray(new_id)),
+        expression=gnm_p.expression.update(jnp.asarray(expr_pfu), mask=active_mask_jnp),
+        rotations=gnm_p.rotations.update(jnp.asarray(rot_pfu), mask=active_mask_jnp),
+    )
+    return observations, parameters.replace(gnm=updated_gnm)
+
+
 # --------------------------------------------------------------------------
 # Vertices
 # --------------------------------------------------------------------------
@@ -634,11 +756,24 @@ def _fit_and_save(m, observations, fitted, args, chunk, pad_T, T_orig, W_s, H_s,
     a, b = progress_span
     gnm_np, gnm_jnp = m["gnm_np"], m["gnm_jnp"]
     t = time.time()
-    _progress(a, "identity warm start")
-    observations, fitted = _warmstart_identity_keyframes(m["gmr_model"], observations, fitted, n_keys=3)
+    use_gmr_expr = bool(getattr(args, "gmr_expression_init", False))
+    if use_gmr_expr:
+        gmr_end = a + 0.10 * (b - a)
+        _progress(a, "GMR expression warm start")
+        observations, fitted = _warmstart_gmr_full(
+            m["gmr_model"], observations, fitted, num_real=T_orig,
+            on_progress=lambda f: _progress(a + (gmr_end - a) * f, "GMR expression warm start"),
+        )
+        pnp_at = gmr_end
+        f0 = a + 0.18 * (b - a)
+    else:
+        _progress(a, "identity warm start")
+        observations, fitted = _warmstart_identity_keyframes(m["gmr_model"], observations, fitted, n_keys=3)
+        pnp_at = a + 0.05 * (b - a)
+        f0 = a + 0.16 * (b - a)
     times["gmr"] = times.get("gmr", 0.0) + time.time() - t
     t = time.time()
-    _progress(a + 0.05 * (b - a), "pose init (PnP)")
+    _progress(pnp_at, "pose init (PnP)")
     pnp_pool = futures.ThreadPoolExecutor(max_workers=_num_threads())
     try:
         _install_parallel_pnp(pnp_pool)
@@ -648,7 +783,6 @@ def _fit_and_save(m, observations, fitted, args, chunk, pad_T, T_orig, W_s, H_s,
     times["pnp"] = times.get("pnp", 0.0) + time.time() - t
 
     t = time.time()
-    f0 = a + 0.16 * (b - a)
     _progress(f0, "fitting")
     stages = _video_stages(args.cal_steps, args.temp_steps, chunk, args.expr_freedom, args.smoothing,
                            args.identity_rigidity)
@@ -1006,7 +1140,7 @@ def cmd_extract_multi(args):
         frames_pad = np.concatenate([frames_work, np.repeat(frames_work[-1:], pad_T - T_orig, axis=0)], axis=0)
 
     _progress(0.01, "loading models")
-    m = _get_models(need_extract=True)
+    m = _get_models(need_extract=True, landmark_preset=args.landmark_model)
     gnm_np = m["gnm_np"]
     lm_models = m["landmark_models"]
     lm0 = lm_models[0]
@@ -1048,7 +1182,7 @@ def cmd_extract_multi(args):
             obs = dataclasses.replace(obs, boxes=bx)
             pre = pipeline_module.ProcessorPipeline(processors=(
                 landmarks_processor.DenseLandmarksProcessor(
-                    model=_ParallelLandmarkModel(lm_models, pool), refinement_steps=0 if args.fast_landmarks else 1),
+                    model=_dense_landmark_model(m, pool, args.landmark_model), refinement_steps=0 if args.fast_landmarks else 1),
                 *builder.processors[1:],
                 landmark_weights.OutOfFrameWeightsProcessor(),
                 intrinsics.IntrinsicsFromImageSizeProcessor(),
@@ -1123,7 +1257,7 @@ def cmd_extract(args):
 
     _progress(0.01, "loading models")
     t = time.time()
-    m = _get_models(need_extract=True)
+    m = _get_models(need_extract=True, landmark_preset=args.landmark_model)
     gnm_np, gnm_jnp = m["gnm_np"], m["gnm_jnp"]
     lm_models = m["landmark_models"]
     times["models"] = time.time() - t
@@ -1136,7 +1270,7 @@ def cmd_extract(args):
             lm_models, pool, num_real=T_orig, refinement_steps=args.track_refinement,
             on_progress=lambda f: _progress(0.02 + 0.33 * f, "tracking"),
         )
-        dense_model = _ParallelLandmarkModel(lm_models, pool)
+        dense_model = _dense_landmark_model(m, pool, args.landmark_model)
         img_proc = image_io.ImageProcessor.from_images(list(frames_pad))
         builder = collection_builder.CollectionBuilder.from_scenario(
             scenario.Scenario.SINGLE_PERSON_VIDEO, gnm_np=gnm_np, image_processor=img_proc
@@ -1452,6 +1586,8 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--identity_rigidity", type=float, default=1.0)
     pe.add_argument("--track_refinement", type=int, default=2, help="ROI refinement passes per frame while tracking (official default 2)")
     pe.add_argument("--temporal_chunk", type=int, default=0, help="0 = fit the whole clip at once; 65 = legacy chunks")
+    pe.add_argument("--landmark_model", default="edge_xxs", choices=["edge_xxs", "vit_large"])
+    pe.add_argument("--gmr_expression_init", action="store_true")
 
     px = sub.add_parser("extract_multi")
     px.add_argument("--frames_npy", required=True)
@@ -1466,6 +1602,8 @@ def build_parser() -> argparse.ArgumentParser:
     px.add_argument("--identity_rigidity", type=float, default=1.0)
     px.add_argument("--masks_npy", default="", help="uint8 [P, T, H, W]: one mask per person (person k = mask k)")
     px.add_argument("--shot_cuts", action="store_true", help="re-find every person after each camera cut")
+    px.add_argument("--landmark_model", default="edge_xxs", choices=["edge_xxs", "vit_large"])
+    px.add_argument("--gmr_expression_init", action="store_true")
 
     pr = sub.add_parser("rerender")
     pr.add_argument("--in_npz", required=True)

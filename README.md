@@ -39,7 +39,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
    ~/.venvs/gnm_v4/bin/pip install -r requirements-gnm.txt
    ```
    The nodes find `~/.venvs/gnm_v4` on their own (`Scripts\python.exe` on Windows). To use another interpreter, set `MFM_GNM_PYTHON=/path/to/python`.
-3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache); each file is logged as `[MFM] Downloading ...` / `[MFM] Downloaded ...`. GNM v4 Body (`gnm_body_v4_0.npz`, ~79 MB, Apache-2.0) also downloads automatically into `ComfyUI/models/mfm_gnm_v4/` the first time you run `MFM_GNMBodyFaceExtract` or `body_mode = gnm_body`. Workflows `07` and `11` (and Mesh Picker `body_mode = gnm_body`) also use ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
+3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache); each file is logged as `[MFM] Downloading ...` / `[MFM] Downloaded ...`. Selecting `landmark_model = vit_large` also auto-downloads Google's GLR v4 ViT-Large checkpoint (~1.6 GB) on first use into the same folder. GNM v4 Body (`gnm_body_v4_0.npz`, ~79 MB, Apache-2.0) downloads automatically into `ComfyUI/models/mfm_gnm_v4/` the first time you run `MFM_GNMBodyFaceExtract` or `body_mode = gnm_body`. Workflows `07` and `11` (and Mesh Picker `body_mode = gnm_body`) also use ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
 
 4. **Disk use.** The video frames are handed to the GNM worker through RAM (`/dev/shm` on Linux/WSL), so a full disk does not stop the nodes. Fits (a few MB each, slow to redo) and posed vertices (float16, quick to redo) are cached in the system temp folder (`comfyui_mfm_cache`), trimmed to **2 GB**: posed vertices go first, then the oldest fits. Set `MFM_CACHE_MAX_GB` to change the limit (`0` keeps only the current job).
 
@@ -56,6 +56,8 @@ Tracks the face in a video `IMAGE` batch, fits the GNM v4 head and renders it.
 - `expression_freedom` divides the expression prior: 10 follows big grimaces.
 - `temporal_smoothing` below 1 keeps fast moves.
 - Both default to 1, which is the official fit.
+- `landmark_model`: `edge_xxs` (~33 MB, default, fast) or `vit_large` (~1.6 GB, auto-downloaded on first use). `vit_large` is Google's high-accuracy GLR model — much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles. Tracking stays fast on `edge_xxs`.
+- `gmr_expression_init`: `False` (default, fast 3-keyframe GMR identity warm start) or `True`. When enabled, GMR ViT-Large runs per frame to warm-start all 383 expression dims (including the 32 tongue coefficients) and eye gaze before fitting, letting tongue-out and extreme mouth shapes clear the lip/teeth collision barriers (slower on CPU).
 
 ### MFM GNM v4 Mesh Options (`MFM_GNMMeshOptions`)
 Chooses what every render shows. Without it you get the default silky-blue look.
@@ -144,6 +146,8 @@ Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `pers
 - `mhr_pose_data` (optional, from Run SAM3D Body Prediction on the same video): every picked person gets the full MHR body with the GNM head on it, rendered as one mesh with one depth buffer, so hands in front of faces and people in front of each other are drawn correctly. Bodies are matched to heads on every frame by where their heads project. `body_neck_cut` sets where the MHR head is removed (raise it if a gap shows at the neck). The Face Editor does not redraw the bodies yet.
 - `max_people` (optional, defaults to `1`): maximum number of people to segment and mesh (`1` or `2`). Wire `MFM Reference Pictures`' `count` here so 1-person runs never auto-detect a background face when nobody is picked.
 - `body_mode` (optional, defaults to `head_only`): set to `gnm_body` to generate a **100% unified GNM v4 Body + Face** mesh (37,105 vertices, zero neck seam, fitted in PyTorch inside ComfyUI; auto-runs built-in SAM 3D Body if `mhr_pose_data` is not connected, downloading `gnm_body_v4_0.npz` ~79 MB on first use into `models/mfm_gnm_v4/`). Use `mhr_merge` for the legacy MHR body + GNM head cut merge. Standalone single-person node: **MFM GNM v4 Body + Face Extract (100% GNM)** (`MFM_GNMBodyFaceExtract`).
+- `hands_mode` (optional, defaults to `full`): controls GNM Body hand/arm fitting. `full` (default) always tracks both arms and hands with anatomical finger joint constraints, 2-stage palm/finger alignment, and generously padded 1-person SAM 3D Body boxes (without a tight binary mask) so foreground props like microphones do not clip raised hands; `auto` relaxes arms straight down when elbows/hands are off-screen or hugging the bottom border (preventing phantom hands in bust/podcast close-ups); `relaxed_down` always keeps arms down at the sides for clean head + shoulders + chest close-ups.
+- `landmark_model` (`edge_xxs` | `vit_large`) and `gmr_expression_init` (`False` | `True`): enable `gmr_expression_init` (and optionally `landmark_model = vit_large`) to capture tongue-out and extreme mouth expressions automatically.
 - `landmarks_2d` defaults to `off`. Choose `data_only` to export `landmarks_json` without rendering. Green and TURBO also output `landmarks_image` on black. These are tracked observations before mesh edits.
 - The JSON includes working width, height, fps and one track per Picker slot. Each frame has 729 pixel coordinates (x right, y down, origin at top left) and weights. Missing faces are null. When available, `edges` indexes the 729 points and `landmark_indices` maps them to GNM vertices. Keep the original NPZ files for full precision.
 
@@ -156,6 +160,7 @@ For one or several people in one video.
 - **Taking a person back:** inside their mask when masks are given; otherwise the biggest face for one person, or the face that looks most like them (a coarse color signature) for several.
 - **`person_1_mask` / `person_2_mask` (optional):** where each person is on each frame. They decide whose face gets which mesh (person k = mask k = `<Picture k>`), follow people through exits and cuts, and hide the mesh where a mask is empty. With masks, the number of people is the number of masks. A good source is *Super SAM Segment (Advanced)* with that person's picture as `reference_image`, steadied by *Super SAM Video Track*; any per-frame MASK works.
 - Each person is fitted separately, and all of them are drawn in one scene in the Mesh Options color_mode (gnm_studio uses the same studio blue for every person).
+- Also exposes optional `body_mode`, `hands_mode` (`full` | `auto` | `relaxed_down`), `landmark_model` (`edge_xxs` | `vit_large`), and `gmr_expression_init` (`False` | `True`), with the same behavior as Mesh Picker.
 - Outputs: `mesh_only`, `mesh_overlay`, `people` (with the per-frame presence) and `people_count`.
 
 `identity_mode = clean_prior` gives every person a random synthetic head (`prior_seed`, `prior_std`; person k uses `prior_seed + k - 1`) with the same motion. The generated faces then follow the reference pictures instead of the nose and face shape of the people in the video.
@@ -168,7 +173,7 @@ For one or several people in one video.
 
 ### MFM Face Editor (`MFM_GNMFaceEditor`)
 
-Edit a fitted clip by hand, frame by frame, with every parameter GNM has. The fitter only follows the landmarks it detects. It never sees the tongue, for example, so a tongue sticking out stays inside the mouth. Connect `mfm_params` (and the original `images`) and press **▶ Load** on the node. Load runs only this node (and the fit feeding it), so the editor opens inside the node without rendering the clip. **⤢ Full** opens the same editor full screen (Esc to go back), and **↻ Reload** picks up a new video, fit or options.
+Edit a fitted clip by hand, frame by frame, with every parameter GNM has. With the default fast settings (`edge_xxs`, `gmr_expression_init = False`), a tongue sticking out or extreme mouth shapes can stay behind the lip/teeth collision barrier; turn on `gmr_expression_init` (and optionally `landmark_model = vit_large`) to capture them automatically, or refine any frame by hand here. Connect `mfm_params` (and the original `images`) and press **▶ Load** on the node. Load runs only this node (and the fit feeding it), so the editor opens inside the node without rendering the clip. **⤢ Full** opens the same editor full screen (Esc to go back), and **↻ Reload** picks up a new video, fit or options.
 
 The editor is a 3D view. The mesh is drawn over the video through the fit's own camera. Keyboard shortcuts work while the pointer is over the panel.
 
@@ -231,9 +236,9 @@ A vision-language model fixes the mesh by itself, with the Face Editor's control
 
 ### MFM GNM v4 Body + Face Extract (100% GNM) (`MFM_GNMBodyFaceExtract`)
 Fits a **100% unified GNM v4 Body + Face** mesh (37,105 vertices, 64 control joints + 24 swing-twist helpers = 88 LBS deformation joints: body, hands, fingers, head, eyes, teeth, gums and tongue — zero MHR triangles and zero neck seam) directly on GPU in ComfyUI's PyTorch, with no JAX worker changes or TensorFlow dependency.
-- Auto-runs ComfyUI's built-in **SAM 3D Body** (`sam_3d_body_dinov3_bf16.safetensors` in `models/detection/`) for 3D body and hand keypoints, or accepts an optional precomputed `mhr_pose_data` input. Unloads SAM 3D Body from VRAM right after prediction.
+- Auto-runs ComfyUI's built-in **SAM 3D Body** (`sam_3d_body_dinov3_bf16.safetensors` in `models/detection/`) for 3D body and hand keypoints, or accepts an optional precomputed `mhr_pose_data` input. Unloads SAM 3D Body from VRAM right after prediction. (Google's GNM v4 repo currently ships landmark and GMR predictors for `HEAD` only, so body/hand pose comes from SAM 3D Body while all 383 facial expressions — including tongue — and eye gaze come from GNM Head.)
 - Transfers all **383 facial expression dimensions**, eye gaze rotations, and 3D head alignment directly from GNM Head.
-- Supports `color_mode` (`gnm_studio`, `per_person`, etc.), `body_fit_steps` (default `80`), `identity_mode` (`original` / `clean_prior`), `run_hand_refinement`, `mesh_background`, and optional `person_mask`.
+- Supports `color_mode` (`gnm_studio`, `per_person`, etc.), `body_fit_steps` (default `80`), `identity_mode` (`original` / `clean_prior`), `run_hand_refinement`, `mesh_background`, optional `person_mask`, `hands_mode` (`full` | `auto` | `relaxed_down`, with anatomical finger limits and 2-stage palm/finger fitting), `landmark_model` (`edge_xxs` | `vit_large`), and `gmr_expression_init`.
 - Outputs: `mesh_only`, `mesh_overlay`, `mfm_params`, `body_params` and `fps`.
 
 ### MFM Body (SAM 3D Body / MHR) + GNM Head (`MFM_BodyHeadMerge`)
@@ -263,8 +268,8 @@ Formats prompts in the caption layout of the MiniMax-H3 FaceMotion LoRAs: the `f
 ## How it runs
 
 **GNM worker** (`gnm_worker.py`) runs in its own venv. It stays loaded between runs when `keep_models_loaded` is on.
-- Tracking: GLR v4 landmarks on several LiteRT instances in parallel threads.
-- Identity warm start: GMR v4.
+- Tracking: GLR v4 landmarks (`edge_xxs` on several LiteRT instances in parallel threads for tracking, plus optional `vit_large` for dense 729-point extraction).
+- Warm start: GMR v4 (3-keyframe identity warm start by default, or per-frame identity + all 383 expressions + eye gaze when `gmr_expression_init` is enabled).
 - Pose initialisation: threaded PnP.
 - Fitting: the whole clip is fitted at once on the GPU with JAX. Each stage runs inside one compiled loop.
 

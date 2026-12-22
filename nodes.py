@@ -420,7 +420,8 @@ _TRACKING = {"accurate": 2, "balanced": 1, "fast": 0}
 
 def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: int, fast_landmarks: bool,
               tracking: str, keep_models_loaded: bool, progress: _Progress | None,
-              expression_freedom: float = 1.0, temporal_smoothing: float = 1.0) -> Path:
+              expression_freedom: float = 1.0, temporal_smoothing: float = 1.0,
+              landmark_model: str = "edge_xxs", gmr_expression_init: bool = False) -> Path:
     """Track + fit a clip (uint8 frames already at working size); cached by content and settings."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     h = _hash_frames(frames_work)
@@ -428,6 +429,8 @@ def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: i
     h.update(f"v2_{fps:.3f}_{cal_steps}_{temp_steps}_{fast_landmarks}_{track_refinement}".encode())
     if expression_freedom != 1.0 or temporal_smoothing != 1.0:  # default keeps the old cache keys
         h.update(f"_ef{expression_freedom:.3f}_sm{temporal_smoothing:.3f}".encode())
+    if landmark_model != "edge_xxs" or gmr_expression_init:
+        h.update(f"_lm{landmark_model}_gmre{int(bool(gmr_expression_init))}".encode())
     work_dir = CACHE_DIR / f"fit_{h.hexdigest()}"
     work_dir.mkdir(parents=True, exist_ok=True)
     out_npz = work_dir / "gnm_params.npz"
@@ -451,6 +454,8 @@ def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: i
                 "--track_refinement", str(track_refinement),
                 "--expr_freedom", str(expression_freedom),
                 "--smoothing", str(temporal_smoothing),
+                "--landmark_model", str(landmark_model),
+                *(["--gmr_expression_init"] if gmr_expression_init else []),
             ],
             keep_models_loaded=keep_models_loaded,
             progress=progress,
@@ -589,12 +594,14 @@ class MFM_GNMExtractVideo:
                 "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Defaults to silky_blue. For Face Motion V3 512, connect Mesh Options and select gnm_studio."}),
                 "expression_freedom": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 100.0, "step": 0.5, "tooltip": "Divides the expression prior weight. 1 = official. 10 lets the fit follow extreme expressions (grimaces, wide mouths) at the cost of a little more jitter."}),
                 "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1, "tooltip": "Scales the temporal vertex velocity/acceleration terms. 1 = official. 0.3-0.5 keeps fast changes (quick mouth/brow moves); higher = smoother."}),
+                "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
+                "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
             },
         }
 
     def extract(self, images, fps, render_mode, prior_std, prior_seed, cal_steps, temp_steps, max_width,
                 fast_landmarks=True, keep_models_loaded=False, tracking="balanced", render_options=None,
-                expression_freedom=1.0, temporal_smoothing=1.0):
+                expression_freedom=1.0, temporal_smoothing=1.0, landmark_model="edge_xxs", gmr_expression_init=False):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         progress = _Progress()
         T, H, W = images.shape[:3]
@@ -607,7 +614,8 @@ class MFM_GNMExtractVideo:
         id_mode = "clean_prior" if render_mode == "prior_swapped_mesh" else "original"
         out_npz = _fit_clip(frames_work, fps, cal_steps, temp_steps, fast_landmarks, tracking,
                             keep_models_loaded or mitsuba, progress.sub(0.0, 0.9),
-                            float(expression_freedom), float(temporal_smoothing))
+                            float(expression_freedom), float(temporal_smoothing),
+                            landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init))
 
         verts = _pose_vertices(str(out_npz), id_mode, prior_std, prior_seed, 1.0, "", keep_models_loaded or mitsuba, progress.sub(0.9, 0.92))
         if mitsuba:
@@ -1541,7 +1549,8 @@ class MFM_BodyHeadMerge:
 def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps: int, temp_steps: int,
                 fast_landmarks: bool, expression_freedom: float, temporal_smoothing: float,
                 keep_models_loaded: bool, progress: _Progress | None, masks: np.ndarray | None = None,
-                shot_cuts: bool = True) -> list[Path]:
+                shot_cuts: bool = True, landmark_model: str = "edge_xxs",
+                gmr_expression_init: bool = False) -> list[Path]:
     """Multi-person track + fit, cached by content and settings. Returns person npz paths (person 1 first).
 
     masks: optional uint8 [P, T, H, W] at the work size, one per person (person k = mask k).
@@ -1550,6 +1559,8 @@ def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps:
     h = _hash_frames(frames_work)
     h.update(f"multi_v2_{fps:.3f}_{max_people}_{cal_steps}_{temp_steps}_{fast_landmarks}_"
              f"{expression_freedom:.3f}_{temporal_smoothing:.3f}_{shot_cuts}".encode())
+    if landmark_model != "edge_xxs" or gmr_expression_init:
+        h.update(f"_lm{landmark_model}_gmre{int(bool(gmr_expression_init))}".encode())
     if masks is not None:
         h.update(hashlib.blake2b(np.ascontiguousarray(masks[:, :, ::4, ::4]).tobytes(), digest_size=16).digest())
     work_dir = CACHE_DIR / f"multi_{h.hexdigest()}"
@@ -1570,7 +1581,9 @@ def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps:
                          *(["--fast_landmarks"] if fast_landmarks else []),
                          *(["--masks_npy", str(mask_npy)] if masks is not None else []),
                          *(["--shot_cuts"] if shot_cuts else []),
-                         "--expr_freedom", str(expression_freedom), "--smoothing", str(temporal_smoothing)],
+                         "--expr_freedom", str(expression_freedom), "--smoothing", str(temporal_smoothing),
+                         "--landmark_model", str(landmark_model),
+                         *(["--gmr_expression_init"] if gmr_expression_init else [])],
                         keep_models_loaded=keep_models_loaded, progress=progress)
         finally:
             in_npy.unlink(missing_ok=True)
@@ -1648,6 +1661,9 @@ class MFM_GNMExtractMultiPerson:
                 "mhr_pose_data": ("MHR_POSE_DATA", {"tooltip": "Optional: Run SAM3D Body Prediction on the same video. Each person then gets the full MHR body with the GNM head on it, all in one mesh (one depth buffer: hands in front of faces and people in front of each other are drawn right). Bodies are matched to heads on every frame by where their heads are."}),
                 "body_neck_cut": ("FLOAT", {"default": 1.60, "min": 1.40, "max": 1.70, "step": 0.01, "tooltip": "With mhr_pose_data: height (rest-pose metres) above which the MHR head is removed. Raise it if a gap shows between the GNM head and the body."}),
                 "body_mode": (["head_only", "gnm_body", "mhr_merge"], {"default": "head_only", "tooltip": "head_only: GNM Head only (unless mhr_pose_data is connected). gnm_body: 100% unified GNM v4 Body + Face fitted in PyTorch (auto-runs SAM 3D Body if mhr_pose_data is not connected; zero neck seam). mhr_merge: legacy MHR body + GNM head cut merge."}),
+                "hands_mode": (["full", "auto", "relaxed_down"], {"default": "full", "tooltip": "GNM Body hand/arm handling. full (default): tracks both arms and hands with anatomical finger limits and 2-stage palm/finger alignment. auto: relaxes arms straight down when elbows/hands are off-screen or hugging the bottom border (prevents phantom hands in bust/podcast close-ups). relaxed_down: always keeps arms relaxed straight down at sides for clean head+shoulders+chest close-ups."}),
+                "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
+                "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
             },
         }
 
@@ -1655,7 +1671,8 @@ class MFM_GNMExtractMultiPerson:
                 keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0,
                 person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True,
                 identity_mode="original", prior_std=0.80, prior_seed=42, mhr_pose_data=None, body_neck_cut=1.60,
-                body_mode="head_only", person_masks=None, person_colors=False, person_hues=False, frames_work=None,
+                body_mode="head_only", hands_mode="full", landmark_model="edge_xxs", gmr_expression_init=False,
+                person_masks=None, person_colors=False, person_hues=False, frames_work=None,
                 progress=None, body_fit_steps=80, sam3d_body_model=None, run_hand_refinement=True):
         """`person_masks` (Python callers, e.g. the Mesh Picker): up to 4 masks instead of person_1/2_mask.
         `person_colors`: each person in its own palette (blue, red, green, gold) instead of the color_mode.
@@ -1673,7 +1690,8 @@ class MFM_GNMExtractMultiPerson:
         masks = _person_masks(list(person_masks) if person_masks else [person_1_mask, person_2_mask], T, W_s, H_s)
         paths = _fit_people(frames_work, fps, max_people if masks is None else len(masks), cal_steps, temp_steps,
                             fast_landmarks, float(expression_freedom), float(temporal_smoothing), True,
-                            progress.sub(0.0, 0.70 if body_mode == "gnm_body" else 0.85), masks=masks, shot_cuts=bool(shot_cuts))
+                            progress.sub(0.0, 0.70 if body_mode == "gnm_body" else 0.85), masks=masks, shot_cuts=bool(shot_cuts),
+                            landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init))
         verts = [_pose_vertices(str(p), identity_mode, float(prior_std), int(prior_seed) + k, 1.0, "", True, None)
                  for k, p in enumerate(paths)]
         if when_lost == "hide":
@@ -1689,7 +1707,7 @@ class MFM_GNMExtractMultiPerson:
                 mhr_pose_data=mhr_pose_data, masks=masks, identity_mode=identity_mode,
                 prior_std=float(prior_std), prior_seed=int(prior_seed), fit_steps=int(body_fit_steps),
                 sam3d_body_model=sam3d_body_model, run_hand_refinement=bool(run_hand_refinement),
-                progress=progress.sub(0.70, 0.99),
+                hands_mode=hands_mode, progress=progress.sub(0.70, 0.99),
             )
         elif mhr_pose_data is not None or body_mode == "mhr_merge":
             if mhr_pose_data is None:
@@ -2050,7 +2068,7 @@ class MFM_ReferencePictures:
 def _draw_people_gnm_body(paths, head_verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues,
                           mhr_pose_data=None, masks=None, identity_mode="original", prior_std=0.80, prior_seed=42,
                           fit_steps=80, expression_scale=1.0, sam3d_body_model=None, run_hand_refinement=True,
-                          progress=None):
+                          hands_mode="full", progress=None):
     """Fit and render 1..N people as 100% unified GNM v4 Body + Face meshes in PyTorch."""
     from . import gnm_body
 
@@ -2073,7 +2091,8 @@ def _draw_people_gnm_body(paths, head_verts, fx, W_s, H_s, frames_work, opts, pe
             body_model, tr, W_s, H_s,
             head_npz_path=str(p), head_verts_cam=hv, head_topo=head_topo,
             fit_steps=fit_steps, identity_mode=identity_mode, prior_std=prior_std,
-            prior_seed=int(prior_seed) + k, expression_scale=expression_scale, progress=p_sub,
+            prior_seed=int(prior_seed) + k, expression_scale=expression_scale,
+            hands_mode=hands_mode, progress=p_sub,
         )
         bverts_list.append(bv)
         bfocal_list.append(tr["focal"])
@@ -2124,6 +2143,9 @@ class MFM_GNMBodyFaceExtract:
                 "run_hand_refinement": ("BOOLEAN", {"default": True, "tooltip": "Run SAM 3D Body hand refinement when auto-extracting body pose."}),
                 "mesh_background": (["black", "white", "gray"], {"default": "black"}),
                 "person_mask": ("MASK", {"tooltip": "Optional tracking mask for the subject (selects both face and body)."}),
+                "hands_mode": (["full", "auto", "relaxed_down"], {"default": "full", "tooltip": "GNM Body hand/arm handling. full (default): tracks both arms and hands with anatomical finger limits and 2-stage palm/finger alignment. auto: relaxes arms straight down when elbows/hands are off-screen or hugging the bottom border (prevents phantom hands in bust/podcast close-ups). relaxed_down: always keeps arms relaxed straight down at sides for clean head+shoulders+chest close-ups."}),
+                "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
+                "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
             },
         }
 
@@ -2131,7 +2153,8 @@ class MFM_GNMBodyFaceExtract:
                 max_width=768, fast_landmarks=True, keep_models_loaded=False, sam3d_body_model=None,
                 mhr_pose_data=None, render_options=None, identity_mode="original", prior_std=0.80, prior_seed=42,
                 expression_freedom=1.0, temporal_smoothing=1.0, expression_scale=1.0, run_hand_refinement=True,
-                mesh_background="black", person_mask=None):
+                mesh_background="black", person_mask=None, hands_mode="full",
+                landmark_model="edge_xxs", gmr_expression_init=False):
         from . import gnm_body
 
         progress = _Progress()
@@ -2149,6 +2172,7 @@ class MFM_GNMBodyFaceExtract:
             frames_work, fps, 1, cal_steps, temp_steps, fast_landmarks,
             float(expression_freedom), float(temporal_smoothing), True,
             progress.sub(0.0, 0.55), masks=masks, shot_cuts=True,
+            landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init),
         )
         head_verts = _pose_vertices(str(paths[0]), identity_mode, float(prior_std), int(prior_seed),
                                     float(expression_scale), "", True, None)
@@ -2171,7 +2195,7 @@ class MFM_GNMBodyFaceExtract:
             head_npz_path=str(paths[0]), head_verts_cam=head_verts, head_topo=_topology(),
             fit_steps=int(body_fit_steps), identity_mode=identity_mode, prior_std=float(prior_std),
             prior_seed=int(prior_seed), expression_scale=float(expression_scale),
-            progress=progress.sub(0.78, 0.96),
+            hands_mode=hands_mode, progress=progress.sub(0.78, 0.96),
         )
         opts_dict = {**(render_options or {}), "color_mode": color_mode, "mesh_background": mesh_background}
         opts = _opts(opts_dict)

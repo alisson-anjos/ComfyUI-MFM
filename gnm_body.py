@@ -509,7 +509,7 @@ def sam3d_body_choices() -> list[str]:
     return names if names else [DEFAULT_SAM3D_MODEL]
 
 
-def _masks_to_sam3d_inputs(masks: np.ndarray, pad_frac: float = 0.12):
+def _masks_to_sam3d_inputs(masks: np.ndarray, pad_frac: float = 0.12, expand_bottom_edge: bool = False):
     """masks: uint8/bool `(P, T, H, W)` -> `(per_frame_bboxes, per_frame_masks)` for `run_batched_frames`."""
     P, T, H, W = masks.shape
     bboxes_out, masks_out = [], []
@@ -525,6 +525,8 @@ def _masks_to_sam3d_inputs(masks: np.ndarray, pad_frac: float = 0.12):
             pw, ph = (x1 - x0) * pad_frac, (y1 - y0) * pad_frac
             x0, y0 = max(0.0, x0 - pw), max(0.0, y0 - ph)
             x1, y1 = min(float(W), x1 + pw), min(float(H), y1 + ph)
+            if expand_bottom_edge and y1 >= 0.90 * H:
+                y1 = float(H)
             boxes.append([x0, y0, x1, y1])
             mlist.append(torch.from_numpy(m.astype(np.uint8)))
         if boxes:
@@ -547,8 +549,9 @@ def run_sam3d_body(
     """Run ComfyUI's built-in SAM 3D Body on uint8 `(T, H, W, 3)` frames and return `mhr_pose_data`."""
     model_file = model_file or sam3d_body_choices()[0]
     T, H, W = frames_u8.shape[:3]
+    single_nomask = bool(masks is not None and masks.shape[0] == 1)
     h = hashlib.blake2b(digest_size=16)
-    h.update(f"sam3d_{model_file}_{run_hand_refinement}_{T}_{H}_{W}".encode())
+    h.update(f"sam3d_{model_file}_{run_hand_refinement}_{single_nomask}_{T}_{H}_{W}".encode())
     h.update(np.ascontiguousarray(frames_u8[::max(1, T // 8), ::8, ::8]).tobytes())
     if masks is not None:
         h.update(np.ascontiguousarray(masks[:, ::max(1, T // 8), ::8, ::8]).tobytes())
@@ -566,8 +569,13 @@ def run_sam3d_body(
     patcher = SAM3DBody_Loader.execute(model_file).args[0]
     inner = patcher.model
     try:
-        if masks is not None and masks.shape[0] > 0:
-            per_frame_bboxes, per_frame_masks = _masks_to_sam3d_inputs(masks)
+        if masks is not None and masks.shape[0] == 1:
+            # For 1 person, pass a generously padded bbox WITHOUT a tight SAM2 binary mask so
+            # foreground objects (e.g. microphones) never erase a raised hand from the crop.
+            per_frame_bboxes, _ = _masks_to_sam3d_inputs(masks, pad_frac=0.25, expand_bottom_edge=True)
+            per_frame_masks = None
+        elif masks is not None and masks.shape[0] > 1:
+            per_frame_bboxes, per_frame_masks = _masks_to_sam3d_inputs(masks, pad_frac=0.12)
         else:
             full = torch.tensor([[0.0, 0.0, float(W), float(H)]], dtype=torch.float32)
             per_frame_bboxes = [full.clone() for _ in range(T)]
@@ -738,6 +746,58 @@ def _extract_head_anchors(head_verts: np.ndarray, head_topo: mfm_render.MeshTopo
     }
 
 
+def _soft_range(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    return F.relu(x - hi).pow(2) + F.relu(lo - x).pow(2)
+
+
+def _compute_arm_hand_visibility(
+    kp2d_np: np.ndarray,
+    W: int,
+    H: int,
+    hands_mode: str = "full",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per-frame soft visibility in `[0, 1]` for `(r_hand, l_hand, r_elbow, l_elbow)`.
+
+    In `auto` mode, when an elbow is below the bottom frame edge (tight bust/podcast close-ups),
+    SAM 3D Body hallucinates folded hands hovering near `y in [0.86*H, 1.05*H]`. We ramp those
+    down smoothly toward 0 while keeping clearly raised hands (`y <= 0.82*H`) at 1.
+    """
+    T = len(kp2d_np)
+    if hands_mode == "full":
+        ones = np.ones(T, dtype=np.float32)
+        return ones, ones.copy(), ones.copy(), ones.copy()
+    if hands_mode == "relaxed_down":
+        zeros = np.zeros(T, dtype=np.float32)
+        return zeros, zeros.copy(), zeros.copy(), zeros.copy()
+
+    def _side_vis(elbow_idx: int, wrist_idx: int, mcp_idxs: list[int]) -> tuple[np.ndarray, np.ndarray]:
+        palm_idxs = [wrist_idx, *mcp_idxs]
+        x_c = np.median(kp2d_np[:, palm_idxs, 0], axis=1)
+        y_c = np.median(kp2d_np[:, palm_idxs, 1], axis=1)
+        ex = kp2d_np[:, elbow_idx, 0]
+        ey = kp2d_np[:, elbow_idx, 1]
+
+        x_vis = np.clip(np.minimum(x_c, W - x_c) / max(0.04 * W, 1.0), 0.0, 1.0)
+        y_top_vis = np.clip(y_c / max(0.03 * H, 1.0), 0.0, 1.0)
+        elbow_vis = (
+            np.clip((1.00 * H - ey) / max(0.08 * H, 1.0), 0.0, 1.0)
+            * np.clip((np.minimum(ex, W - ex) + 0.04 * W) / max(0.08 * W, 1.0), 0.0, 1.0)
+        )
+        wide_y_vis = np.clip((1.02 * H - y_c) / max(0.06 * H, 1.0), 0.0, 1.0)
+        close_y_vis = np.clip((0.91 * H - y_c) / max(0.09 * H, 1.0), 0.0, 1.0)
+        y_bot_vis = elbow_vis * wide_y_vis + (1.0 - elbow_vis) * close_y_vis
+        hand_vis = (x_vis * y_top_vis * y_bot_vis).astype(np.float32)
+        elbow_vis = elbow_vis.astype(np.float32)
+        if T >= 3:
+            padded = np.pad(hand_vis, 1, mode="edge")
+            hand_vis = ((padded[:-2] + padded[1:-1] + padded[2:]) / 3.0).astype(np.float32)
+        return hand_vis, elbow_vis
+
+    r_h, r_e = _side_vis(8, 41, [24, 28, 32, 36, 40])
+    l_h, l_e = _side_vis(7, 62, [45, 49, 53, 57, 61])
+    return r_h, l_h, r_e, l_e
+
+
 def fit_gnm_body(
     body_model: GNMBodyTorch,
     mhr_track: dict,
@@ -751,6 +811,7 @@ def fit_gnm_body(
     prior_std: float = 0.80,
     prior_seed: int = 42,
     expression_scale: float = 1.0,
+    hands_mode: str = "full",
     progress=None,
 ) -> tuple[np.ndarray, dict]:
     """Fit GNM v4 Body (skeleton + 64 joints + translation + 383 facial expressions) in PyTorch.
@@ -765,6 +826,9 @@ def fit_gnm_body(
     body_verts_np = mhr_track["body_verts"]
     hmask = mhr_track.get("head_mask")
     T = len(kp3d_np)
+
+    hands_mode = str(hands_mode or "full")
+    r_hvis_np, l_hvis_np, r_evis_np, l_evis_np = _compute_arm_hand_visibility(kp2d_np, W, H, hands_mode=hands_mode)
 
     # Load GNM Head expressions, eye rotations, and optional 3D face anchors aligned to body camera.
     expr_np = np.zeros((T, body_model.expression_dim), dtype=np.float32)
@@ -809,11 +873,69 @@ def fit_gnm_body(
         gnm_j_list.append(jidx[gname])
         w_list.append(0.35)
 
+    r_hand_mhr_set = {41, *(mi for mi, _ in _HAND_MHR_R)}
+    l_hand_mhr_set = {62, *(mi for mi, _ in _HAND_MHR_L)}
+    r_hand_pair_pos = [p for p, mi in enumerate(mhr_idx_list) if mi in r_hand_mhr_set]
+    l_hand_pair_pos = [p for p, mi in enumerate(mhr_idx_list) if mi in l_hand_mhr_set]
+    r_elbow_pair_pos = mhr_idx_list.index(8)
+    l_elbow_pair_pos = mhr_idx_list.index(7)
+
+    # Finger anatomical & palm/segment index lists.
+    four_fingers = ("index", "middle", "ring", "pinky")
+    all_fingers = ("thumb", *four_fingers)
+    finger_mcp_idx = [jidx[f"{s}_hand_{f}_1"] for s in ("right", "left") for f in four_fingers]
+    finger_pip_idx = [jidx[f"{s}_hand_{f}_2"] for s in ("right", "left") for f in four_fingers]
+    finger_dip_idx = [jidx[f"{s}_hand_{f}_3"] for s in ("right", "left") for f in four_fingers]
+    thumb_1_idx = [jidx["right_hand_thumb_1"], jidx["left_hand_thumb_1"]]
+    thumb_2_idx = [jidx["right_hand_thumb_2"], jidx["left_hand_thumb_2"]]
+    thumb_3_idx = [jidx["right_hand_thumb_3"], jidx["left_hand_thumb_3"]]
+    leaf_tip_idx = [jidx[f"{s}_hand_{f}_4"] for s in ("right", "left") for f in all_fingers]
+    r_finger_ctrl_idx = [jidx[f"right_hand_{f}_{k}"] for f in all_fingers for k in (1, 2, 3)]
+    l_finger_ctrl_idx = [jidx[f"left_hand_{f}_{k}"] for f in all_fingers for k in (1, 2, 3)]
+    elbows_idx = [jidx["right_elbow"], jidx["left_elbow"]]
+    wrists_idx = [jidx["right_hand"], jidx["left_hand"]]
+
+    def _hand_geo_indices(pairs: tuple[tuple[int, str], ...], wrist_mhr: int, wrist_gnm_name: str):
+        by_name = {gn: mi for mi, gn in pairs}
+        side = "right" if wrist_gnm_name.startswith("right") else "left"
+        gnm_mcp = [jidx[f"{side}_hand_{f}_1"] for f in all_fingers]
+        mhr_mcp = [by_name[f"{side}_hand_{f}_1"] for f in all_fingers]
+        gnm_seg_p, gnm_seg_c, mhr_seg_p, mhr_seg_c = [], [], [], []
+        for f in all_fingers:
+            for k in (1, 2, 3):
+                pn, cn = f"{side}_hand_{f}_{k}", f"{side}_hand_{f}_{k + 1}"
+                gnm_seg_p.append(jidx[pn])
+                gnm_seg_c.append(jidx[cn])
+                mhr_seg_p.append(by_name[pn])
+                mhr_seg_c.append(by_name[cn])
+        return jidx[wrist_gnm_name], wrist_mhr, gnm_mcp, mhr_mcp, gnm_seg_p, gnm_seg_c, mhr_seg_p, mhr_seg_c
+
+    r_geo = _hand_geo_indices(_HAND_MHR_R, 41, "right_hand")
+    l_geo = _hand_geo_indices(_HAND_MHR_L, 62, "left_hand")
+
     # ComfyUI executes nodes inside `torch.inference_mode()`; opt out so autograd works cleanly.
     with torch.inference_mode(False), torch.enable_grad():
         mhr_idx_t = torch.tensor(mhr_idx_list, dtype=torch.long, device=dev)
         gnm_j_t = torch.tensor(gnm_j_list, dtype=torch.long, device=dev)
         pair_w = torch.tensor(w_list, dtype=torch.float32, device=dev)  # (P,)
+
+        r_hvis_t = torch.from_numpy(r_hvis_np).to(dev)
+        l_hvis_t = torch.from_numpy(l_hvis_np).to(dev)
+        r_evis_t = torch.from_numpy(r_evis_np).to(dev)
+        l_evis_t = torch.from_numpy(l_evis_np).to(dev)
+
+        finger_mcp_t = torch.tensor(finger_mcp_idx, dtype=torch.long, device=dev)
+        finger_pip_t = torch.tensor(finger_pip_idx, dtype=torch.long, device=dev)
+        finger_dip_t = torch.tensor(finger_dip_idx, dtype=torch.long, device=dev)
+        thumb_1_t = torch.tensor(thumb_1_idx, dtype=torch.long, device=dev)
+        thumb_2_t = torch.tensor(thumb_2_idx, dtype=torch.long, device=dev)
+        thumb_3_t = torch.tensor(thumb_3_idx, dtype=torch.long, device=dev)
+        no_twist_t = torch.tensor(finger_mcp_idx + finger_pip_idx + finger_dip_idx + thumb_2_idx + thumb_3_idx, dtype=torch.long, device=dev)
+        hinge_no_x_t = torch.tensor(finger_pip_idx + finger_dip_idx, dtype=torch.long, device=dev)
+        r_finger_ctrl_t = torch.tensor(r_finger_ctrl_idx, dtype=torch.long, device=dev)
+        l_finger_ctrl_t = torch.tensor(l_finger_ctrl_idx, dtype=torch.long, device=dev)
+        elbows_t = torch.tensor(elbows_idx, dtype=torch.long, device=dev)
+        wrists_t = torch.tensor(wrists_idx, dtype=torch.long, device=dev)
 
         # Toe targets (midpoint of big toe & small toe in MHR70).
         l_toe_target = torch.from_numpy(0.5 * (kp3d_np[:, 15] + kp3d_np[:, 16])).to(dev)
@@ -823,7 +945,10 @@ def fit_gnm_body(
         # Torso Procrustes initialization (maps GNM Body +Y-up/+Z-forward cleanly into OpenCV +Y-down/+Z-depth).
         j_tmpl_np = body_model.template_joints.detach().cpu().numpy()
         hips_i = jidx["hips"]
-        src_torso = j_tmpl_np[[jidx["hips"], jidx["neck"], jidx["left_arm"], jidx["right_arm"], jidx["left_leg"], jidx["right_leg"]]]
+        r_arm_j, l_arm_j = jidx["right_arm"], jidx["left_arm"]
+        r_elbow_j, l_elbow_j = jidx["right_elbow"], jidx["left_elbow"]
+        r_hand_j, l_hand_j = jidx["right_hand"], jidx["left_hand"]
+        src_torso = j_tmpl_np[[jidx["hips"], jidx["neck"], l_arm_j, r_arm_j, jidx["left_leg"], jidx["right_leg"]]]
         init_R_world = np.zeros((T, body_model.num_joints, 3), dtype=np.float32)
         init_trans = np.zeros((T, 3), dtype=np.float32)
         for t in range(T):
@@ -837,26 +962,32 @@ def fit_gnm_body(
                 kp3d_np[t, 10],
             ], axis=0)
             R0 = _kabsch_rotmat(src_torso, dst_torso)
-            # Convert R0 to axis-angle via torch helper.
             init_R_world[t, hips_i] = rotmat_to_axis_angle(torch.from_numpy(R0.astype(np.float32))).numpy()
-            # Solve translation so rotated hip lands on MHR hip midpoint.
             init_trans[t] = hips_t - j_tmpl_np[hips_i]
 
         # Set initialized eye rotations (world-aligned -> bone-aligned).
         init_R_world[:, jidx["left_eye"]] = eye_l_world
         init_R_world[:, jidx["right_eye"]] = eye_r_world
-        init_R_bone = body_model.world_to_bone_rotations(torch.from_numpy(init_R_world).to(dev))
+        init_R_bone = body_model.world_to_bone_rotations(torch.from_numpy(init_R_world).to(dev)).clone()
+        # Relaxed arms-down initialization when a hand is off-screen / relaxed.
+        init_R_bone[:, r_arm_j, 0] = 0.68 * (1.0 - r_hvis_t)
+        init_R_bone[:, l_arm_j, 0] = 0.68 * (1.0 - l_hvis_t)
+        init_R_bone[:, leaf_tip_idx, :] = 0.0
 
         # Parameters to optimize (fresh non-inference leaf tensors).
         z_skel = torch.zeros(body_model.skeletal_pca_mapping.shape[0], dtype=torch.float32, device=dev, requires_grad=True)
         rot_opt = init_R_bone.detach().clone().requires_grad_(True)
         trans_opt = torch.tensor(init_trans, dtype=torch.float32, device=dev, requires_grad=True)
 
-        # Fixed mask keeps eye rotations locked to GNM Head.
+        # Fixed mask keeps eye rotations locked to GNM Head and leaf tip joints (*_4, sw_sum=0) at 0.
         eye_mask = torch.zeros((1, body_model.num_joints, 1), dtype=torch.float32, device=dev)
         eye_mask[0, jidx["left_eye"], 0] = 1.0
         eye_mask[0, jidx["right_eye"], 0] = 1.0
-        eye_rot_fixed = init_R_bone.detach()
+        eye_mask[0, leaf_tip_idx, 0] = 1.0
+        eye_rot_fixed = init_R_bone.detach().clone()
+        eye_rot_fixed[:, leaf_tip_idx, :] = 0.0
+
+        relaxed_arm_target = torch.tensor([0.68, 0.0, 0.0], dtype=torch.float32, device=dev)
 
         # Targets on GPU.
         kp3d_t = torch.from_numpy(kp3d_np).to(dev)
@@ -866,6 +997,52 @@ def fit_gnm_body(
         kp3d_sel = kp3d_t.index_select(1, mhr_idx_t)  # (T, P, 3)
         kp2d_sel = kp2d_t.index_select(1, mhr_idx_t)  # (T, P, 2)
         wh_norm = float(max(W, H))
+
+        # Per-frame, per-pair weights (dim off-screen / border-hallucinated hands & elbows).
+        pair_w_t = pair_w[None, :] * valid_t[:, None]  # (T, P)
+        pair_w_t[:, r_hand_pair_pos] = pair_w_t[:, r_hand_pair_pos] * r_hvis_t[:, None]
+        pair_w_t[:, l_hand_pair_pos] = pair_w_t[:, l_hand_pair_pos] * l_hvis_t[:, None]
+        r_e_scale = torch.maximum(r_evis_t, r_hvis_t)
+        l_e_scale = torch.maximum(l_evis_t, l_hvis_t)
+        if hands_mode == "full":
+            r_e_scale = torch.clamp(r_e_scale, min=0.15)
+            l_e_scale = torch.clamp(l_e_scale, min=0.15)
+        elif hands_mode == "relaxed_down":
+            r_e_scale = torch.zeros_like(r_e_scale)
+            l_e_scale = torch.zeros_like(l_e_scale)
+        else:
+            r_e_scale = torch.clamp(r_e_scale, min=0.25)
+            l_e_scale = torch.clamp(l_e_scale, min=0.25)
+        pair_w_t[:, r_elbow_pair_pos] = pair_w_t[:, r_elbow_pair_pos] * r_e_scale
+        pair_w_t[:, l_elbow_pair_pos] = pair_w_t[:, l_elbow_pair_pos] * l_e_scale
+        pair_w_sum = torch.clamp(pair_w_t.sum(), min=1.0)
+
+        # In-frame mask for 2D reprojection so off-screen limbs never distort visible alignment.
+        in_frame_2d = (
+            (kp2d_sel[..., 0] >= -0.05 * W)
+            & (kp2d_sel[..., 0] <= 1.05 * W)
+            & (kp2d_sel[..., 1] >= -0.05 * H)
+            & (kp2d_sel[..., 1] <= 1.05 * H)
+        ).float()
+        w_row_2d = pair_w_t * in_frame_2d
+        w_row_2d_sum = torch.clamp(w_row_2d.sum(), min=1.0)
+
+        # Precompute palm-relative vectors & unit finger bone directions for both hands.
+        def _prep_hand_targets(geo, hvis_t):
+            gw, mw, gm, mm, gsp, gsc, msp, msc = geo
+            gm_t = torch.tensor(gm, dtype=torch.long, device=dev)
+            mm_t = torch.tensor(mm, dtype=torch.long, device=dev)
+            gsp_t = torch.tensor(gsp, dtype=torch.long, device=dev)
+            gsc_t = torch.tensor(gsc, dtype=torch.long, device=dev)
+            msp_t = torch.tensor(msp, dtype=torch.long, device=dev)
+            msc_t = torch.tensor(msc, dtype=torch.long, device=dev)
+            tgt_palm = kp3d_t.index_select(1, mm_t) - kp3d_t[:, mw : mw + 1]
+            tgt_dir = F.normalize(kp3d_t.index_select(1, msc_t) - kp3d_t.index_select(1, msp_t), dim=-1, eps=1e-6)
+            hw = hvis_t * valid_t
+            return gw, gm_t, gsp_t, gsc_t, tgt_palm, tgt_dir, hw, torch.clamp(hw.sum(), min=1.0), bool((hw > 0).any().item())
+
+        r_hand_tgt = _prep_hand_targets(r_geo, r_hvis_t)
+        l_hand_tgt = _prep_hand_targets(l_geo, l_hvis_t)
 
         # Detect shot cuts from hip jumps so temporal smoothing never drags across cuts.
         if T > 1:
@@ -892,38 +1069,36 @@ def fit_gnm_body(
             eye_targets_t = None
             expr_t = None
 
-        # Hinge/twist regularization indices (non-root joints).
-        non_root_idx = [i for i in range(body_model.num_joints) if i not in (hips_i, eye_l_j, eye_r_j)]
+        # Hinge/twist regularization indices (non-root joints; arms handled separately so relaxed arms never pull back toward A-pose).
+        skip_reg = {hips_i, eye_l_j, eye_r_j, r_arm_j, l_arm_j, *leaf_tip_idx}
+        non_root_idx = [i for i in range(body_model.num_joints) if i not in skip_reg]
         non_root_t = torch.tensor(non_root_idx, dtype=torch.long, device=dev)
-        # Stronger prior on spine/shoulder/fingers so limbs stay anatomical.
         hand_set = {jidx[n] for _, n in _HAND_MHR_R + _HAND_MHR_L}
         pose_w_np = np.array([0.002 if i in hand_set else 0.008 for i in non_root_idx], dtype=np.float32)
         pose_w_t = torch.from_numpy(pose_w_np).to(dev)[None, :, None]
 
         steps = max(20, int(fit_steps))
+        stage2_start = int(0.40 * steps)
         opt = torch.optim.Adam([
-            {"params": [rot_opt], "lr": 0.05},
+            {"params": [rot_opt], "lr": 0.06},
             {"params": [trans_opt], "lr": 0.03},
             {"params": [z_skel], "lr": 0.02},
         ])
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=0.004)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=0.005)
         cx, cy = W * 0.5, H * 0.5
 
         for step in range(steps):
             opt.zero_grad(set_to_none=True)
-            # Keep eyes locked to GNM Head rotations.
             rot_eff = rot_opt * (1.0 - eye_mask) + eye_rot_fixed * eye_mask
-            # Build skeletal identity (body/face/hand kept zero during pose fitting).
             id_fit = torch.zeros(body_model.identity_dim, dtype=torch.float32, device=dev)
             id_fit = id_fit.index_put((body_model.skel_idx_t,), z_skel @ body_model.skeletal_pca_mapping)
 
             R_w, t_w, j_bind, r_world = body_model.forward_kinematics(id_fit.unsqueeze(0), rot_eff, trans_opt, bone_aligned=True)
             pred_j = t_w.index_select(1, gnm_j_t)  # (T, P, 3)
 
-            # 1. 3D keypoint loss (body + hands + ankles).
+            # 1. 3D keypoint loss (body + hands + ankles, gated by per-frame visibility).
             diff3 = F.smooth_l1_loss(pred_j, kp3d_sel, beta=0.03, reduction="none").mean(dim=-1)  # (T, P)
-            w_row = (pair_w[None, :] * valid_t[:, None])
-            loss_3d = (diff3 * w_row).sum() / torch.clamp(w_row.sum(), min=1.0)
+            loss_3d = (diff3 * pair_w_t).sum() / pair_w_sum
 
             # Toe 3D loss.
             loss_toes = (
@@ -932,13 +1107,62 @@ def fit_gnm_body(
             )
             loss_toes = (loss_toes * valid_t).sum() / torch.clamp(valid_t.sum(), min=1.0)
 
-            # 2. 2D pinhole reprojection loss (keeps silhouette tightly aligned to image).
+            # 2. 2D pinhole reprojection loss (in-frame keypoints only).
             z_safe = torch.clamp(pred_j[..., 2], min=0.2)
             px = cx + focal_t[:, None] * pred_j[..., 0] / z_safe
             py = cy + focal_t[:, None] * pred_j[..., 1] / z_safe
             pred_2d = torch.stack([px, py], dim=-1)
             diff2 = F.smooth_l1_loss(pred_2d / wh_norm, kp2d_sel / wh_norm, beta=0.02, reduction="none").mean(dim=-1)
-            loss_2d = (diff2 * w_row).sum() / torch.clamp(w_row.sum(), min=1.0)
+            loss_2d = (diff2 * w_row_2d).sum() / w_row_2d_sum
+
+            # 2b. 2-stage palm-relative 3D & finger bone-direction cosine loss for visible hands.
+            hand_stage_w = 0.45 if step < stage2_start else 1.35
+            loss_palm = torch.tensor(0.0, device=dev)
+            loss_fdir = torch.tensor(0.0, device=dev)
+            for gw, gm_t, gsp_t, gsc_t, tgt_palm, tgt_dir, hw, hw_sum, has_any in (r_hand_tgt, l_hand_tgt):
+                if not has_any:
+                    continue
+                pred_palm = t_w.index_select(1, gm_t) - t_w[:, gw : gw + 1]
+                lp = F.smooth_l1_loss(pred_palm, tgt_palm, beta=0.01, reduction="none").mean(dim=(1, 2))
+                loss_palm = loss_palm + (lp * hw).sum() / hw_sum
+                pred_dir = F.normalize(t_w.index_select(1, gsc_t) - t_w.index_select(1, gsp_t), dim=-1, eps=1e-6)
+                ld = (1.0 - (pred_dir * tgt_dir).sum(dim=-1)).mean(dim=-1)
+                loss_fdir = loss_fdir + (ld * hw).sum() / hw_sum
+
+            # 2c. Relaxed arms-down prior when hand visibility < 1.0.
+            loss_relax = torch.tensor(0.0, device=dev)
+            for hvis_t, arm_j, elbow_j, hand_j, fctrl_t in (
+                (r_hvis_t, r_arm_j, r_elbow_j, r_hand_j, r_finger_ctrl_t),
+                (l_hvis_t, l_arm_j, l_elbow_j, l_hand_j, l_finger_ctrl_t),
+            ):
+                rw = 1.0 - hvis_t
+                if bool((rw > 0).any().item()):
+                    l_arm = ((rot_eff[:, arm_j] - relaxed_arm_target).pow(2).mean(dim=-1) * rw).mean()
+                    l_eh = (0.5 * (rot_eff[:, elbow_j].pow(2).mean(dim=-1) + rot_eff[:, hand_j].pow(2).mean(dim=-1)) * rw).mean()
+                    l_fg = (rot_eff.index_select(1, fctrl_t).pow(2).mean(dim=(1, 2)) * rw).mean()
+                    loss_relax = loss_relax + 1.20 * l_arm + 0.80 * l_eh + 0.30 * l_fg
+
+            # 2d. Anatomical joint constraints in bone_aligned space.
+            r_mcp = rot_eff.index_select(1, finger_mcp_t)
+            r_pip = rot_eff.index_select(1, finger_pip_t)
+            r_dip = rot_eff.index_select(1, finger_dip_t)
+            r_th1 = rot_eff.index_select(1, thumb_1_t)
+            r_th2 = rot_eff.index_select(1, thumb_2_t)
+            r_th3 = rot_eff.index_select(1, thumb_3_t)
+            r_wr = rot_eff.index_select(1, wrists_t)
+            loss_anat = (
+                6.0 * rot_eff.index_select(1, no_twist_t)[..., 2].pow(2).mean()
+                + 5.0 * rot_eff.index_select(1, hinge_no_x_t)[..., 0].pow(2).mean()
+                + 4.0 * _soft_range(r_mcp[..., 0], -0.35, 0.35).mean()
+                + 4.0 * _soft_range(r_mcp[..., 1], -0.25, 1.55).mean()
+                + 4.0 * _soft_range(r_pip[..., 1], -0.05, 1.85).mean()
+                + 4.0 * _soft_range(r_dip[..., 1], -0.05, 1.45).mean()
+                + 3.0 * (_soft_range(r_th1[..., 0], -0.85, 0.95) + _soft_range(r_th1[..., 1], -0.65, 1.15) + _soft_range(r_th1[..., 2], -0.35, 0.35)).mean()
+                + 3.0 * (_soft_range(r_th2[..., 0], -0.45, 0.45) + _soft_range(r_th2[..., 1], -0.25, 1.35)).mean()
+                + 3.0 * (_soft_range(r_th3[..., 0], -0.20, 0.20) + _soft_range(r_th3[..., 1], -0.20, 1.45)).mean()
+                + 0.8 * rot_eff.index_select(1, elbows_t)[..., 2].pow(2).mean()
+                + 2.0 * (_soft_range(r_wr[..., 0], -1.35, 1.35) + _soft_range(r_wr[..., 1], -1.35, 1.35) + _soft_range(r_wr[..., 2], -1.90, 1.90)).mean()
+            )
 
             # 3. Optional GNM Head 3D anchor loss (locks head position/orientation + eye centers to GNM Head).
             loss_head = torch.tensor(0.0, device=dev)
@@ -955,8 +1179,12 @@ def fit_gnm_body(
                 loss_head = ((le + la) * head_valid_t).sum() / hv_sum
 
             # 4. Priors & temporal smoothness.
-            loss_skel = 0.002 * (z_skel * z_skel).mean()
-            loss_pose = (rot_eff.index_select(1, non_root_t).pow(2) * pose_w_t).mean()
+            loss_skel = 0.008 * (z_skel * z_skel).mean()
+            loss_pose = (
+                (rot_eff.index_select(1, non_root_t).pow(2) * pose_w_t).mean()
+                + 0.008 * (r_hvis_t[:, None] * rot_eff[:, r_arm_j].pow(2)).mean()
+                + 0.008 * (l_hvis_t[:, None] * rot_eff[:, l_arm_j].pow(2)).mean()
+            )
             loss_temp = torch.tensor(0.0, device=dev)
             if cont_1 is not None and cont_1.sum() > 0:
                 cw = cont_1.sum()
@@ -969,7 +1197,18 @@ def fit_gnm_body(
                         acc_r = ((rot_eff[2:] - 2 * rot_eff[1:-1] + rot_eff[:-2]).pow(2).mean(dim=(1, 2)) * cont_2).sum() / cont_2.sum()
                         loss_temp = loss_temp + 0.08 * acc_r
 
-            loss = 4.0 * loss_3d + 1.5 * loss_toes + 8.0 * loss_2d + 5.0 * loss_head + loss_skel + loss_pose + loss_temp
+            loss = (
+                4.0 * loss_3d
+                + 1.5 * loss_toes
+                + 8.0 * loss_2d
+                + 5.0 * loss_head
+                + hand_stage_w * (2.5 * loss_palm + 0.35 * loss_fdir)
+                + loss_relax
+                + loss_anat
+                + loss_skel
+                + loss_pose
+                + loss_temp
+            )
             loss.backward()
             opt.step()
             sched.step()
@@ -995,8 +1234,8 @@ def fit_gnm_body(
         _, t_w_f, _, _ = body_model.forward_kinematics(id_final.unsqueeze(0), rot_final, trans_final, bone_aligned=True)
         err3d = (t_w_f.index_select(1, gnm_j_t)[:, : len(_BODY_JOINT_PAIRS)] - kp3d_sel[:, : len(_BODY_JOINT_PAIRS)]).norm(dim=-1)
         mean_err_cm = float((err3d.mean(dim=1) * valid_t).sum() / torch.clamp(valid_t.sum(), min=1.0)) * 100.0
-        log.info("[MFM] GNM Body fit done (%d frames, %d steps): core 3D joint error %.2f cm", T, steps, mean_err_cm)
-        print(f"[MFM] GNM Body fit done ({T} frames, {steps} steps): core 3D joint error {mean_err_cm:.2f} cm", flush=True)
+        log.info("[MFM] GNM Body fit done (%d frames, %d steps, hands_mode=%s): core 3D joint error %.2f cm", T, steps, hands_mode, mean_err_cm)
+        print(f"[MFM] GNM Body fit done ({T} frames, {steps} steps, hands_mode={hands_mode}): core 3D joint error {mean_err_cm:.2f} cm", flush=True)
 
         verts = body_model.skin_vertices(id_final, expr_t_full, rot_final, trans_final, bone_aligned=True, chunk_size=32)
 
@@ -1010,6 +1249,9 @@ def fit_gnm_body(
         "size": np.array([W, H], dtype=np.int32),
         "valid": valid_np,
         "head_present": head_present,
+        "hands_mode": hands_mode,
+        "r_hand_vis": r_hvis_np,
+        "l_hand_vis": l_hvis_np,
         "mean_core_joint_error_cm": mean_err_cm,
     }
     return verts.numpy(), params
