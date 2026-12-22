@@ -905,7 +905,7 @@ class MFM_MeshPicker:
         base = MFM_GNMExtractMultiPerson.INPUT_TYPES()
         req = dict(base["required"])
         req.pop("max_people")
-        opt = {k: v for k, v in base["optional"].items() if k not in ("person_1_mask", "person_2_mask")}
+        opt = {k: v for k, v in base["optional"].items() if k not in ("person_1_mask", "person_2_mask", "body_mode")}
         return {
             "required": {
                 "images": req.pop("images"),
@@ -925,13 +925,15 @@ class MFM_MeshPicker:
                 "mesh_background": (["black", "white", "gray"], {"default": "black", "tooltip": "Background of mesh_only. Keep black for Face Motion V3 512. The overlay and merged tracks keep their own backgrounds."}),
                 "identity_marker": (["off", "edge", "numbering"], {"tooltip": "Experimental mesh_only markers by Picker slot. Edge uses yellow for 1 and red for 2. Numbering draws 1 or 2 high on the head. Off keeps the V3 512 training look."}),
                 "landmarks_2d": (["off", "google_wireframe_green", "wireframe_confidence_turbo", "data_only"], {"tooltip": "Export 729 points and weights per visible face and frame in working-resolution pixels. Green and TURBO also render all tracked faces on black. Off skips both outputs."}),
+                "max_people": ("INT", {"default": 1, "min": 1, "max": MAX_PEOPLE, "tooltip": "Maximum people to segment and mesh (1 or 2). Wire MFM Reference Pictures' count here so 1-person runs never auto-detect a background face; when nobody is picked, finds up to this many faces on the first frame."}),
+                "body_mode": (["head_only", "gnm_body", "mhr_merge"], {"default": "head_only", "tooltip": "head_only: GNM Head only (unless mhr_pose_data is connected). gnm_body: 100% unified GNM v4 Body + Face fitted in PyTorch (auto-runs SAM 3D Body if mhr_pose_data is not connected; zero neck seam). mhr_merge: legacy MHR body + GNM head cut merge."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     def pick(self, images, fps, sam_model, prompt, threshold, color_mode="per_person", person_colors=True, selection="{}",
              unload_model=True, super_sam_pipe=None, mesh_background="black", identity_marker="off", landmarks_2d="off",
-             unique_id=None, **kw):
+             max_people=1, body_mode="head_only", unique_id=None, **kw):
         status = _Status(unique_id)
         state = parse_state(selection)
         T = int(images.shape[0])
@@ -939,7 +941,8 @@ class MFM_MeshPicker:
         ext = {"kind": "supersam", "pipe": super_sam_pipe} if super_sam_pipe is not None else None
         model = "super_sam_pipe" if ext is not None else sam_model
         sid, sess = session_for(images, model, ext, str(prompt).strip() or "person", float(threshold))
-        people = [k for k in range(1, MAX_PEOPLE + 1) if picks_of(state, k)]
+        limit = max(1, min(MAX_PEOPLE, int(max_people)))
+        people = [k for k in range(1, limit + 1) if picks_of(state, k)]
         lines, tracks = [], {}
         with sess["lock"]:
             thumbs = strip_files(sess)
@@ -961,7 +964,7 @@ class MFM_MeshPicker:
         ppl, n = {"npz_paths": [], "colors": [], "present": []}, 0
         if state["run"] == "full":
             if not people:
-                lines.append(f"nobody picked: the faces of the first frame (up to {MAX_PEOPLE}), left to right")
+                lines.append(f"nobody picked: the faces of the first frame (up to {limit}), left to right")
             status("fitting the meshes (GNM)", 0.35)
             # The picker owns the look, including when Mesh Options supplies a different mode.
             kw["render_options"] = {**(kw.get("render_options") or {}),
@@ -969,9 +972,9 @@ class MFM_MeshPicker:
                                     "identity_marker": identity_marker,
                                     "marker_slots": tuple(k for k in people if k in tracks)}
             mo, ov, ppl, n = MFM_GNMExtractMultiPerson().extract(
-                images, fps, len(masks) if masks else MAX_PEOPLE, person_masks=masks or None,
+                images, fps, len(masks) if masks else limit, person_masks=masks or None,
                 person_colors=color_mode == "per_person", person_hues=bool(person_colors) and color_mode in ("silky_blue", "flat_gray"),
-                progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
+                body_mode=body_mode, progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
             # A picker canvas is local to mesh_only, not part of the track data.
             if ppl.get("render_options"):
                 ppl["render_options"].pop("mesh_background", None)

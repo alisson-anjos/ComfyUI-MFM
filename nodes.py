@@ -1647,6 +1647,7 @@ class MFM_GNMExtractMultiPerson:
                 "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647, "tooltip": "clean_prior: which random head. Person k uses prior_seed + k - 1."}),
                 "mhr_pose_data": ("MHR_POSE_DATA", {"tooltip": "Optional: Run SAM3D Body Prediction on the same video. Each person then gets the full MHR body with the GNM head on it, all in one mesh (one depth buffer: hands in front of faces and people in front of each other are drawn right). Bodies are matched to heads on every frame by where their heads are."}),
                 "body_neck_cut": ("FLOAT", {"default": 1.60, "min": 1.40, "max": 1.70, "step": 0.01, "tooltip": "With mhr_pose_data: height (rest-pose metres) above which the MHR head is removed. Raise it if a gap shows between the GNM head and the body."}),
+                "body_mode": (["head_only", "gnm_body", "mhr_merge"], {"default": "head_only", "tooltip": "head_only: GNM Head only (unless mhr_pose_data is connected). gnm_body: 100% unified GNM v4 Body + Face fitted in PyTorch (auto-runs SAM 3D Body if mhr_pose_data is not connected; zero neck seam). mhr_merge: legacy MHR body + GNM head cut merge."}),
             },
         }
 
@@ -1654,7 +1655,8 @@ class MFM_GNMExtractMultiPerson:
                 keep_models_loaded=False, render_options=None, expression_freedom=1.0, temporal_smoothing=1.0,
                 person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True,
                 identity_mode="original", prior_std=0.80, prior_seed=42, mhr_pose_data=None, body_neck_cut=1.60,
-                person_masks=None, person_colors=False, person_hues=False, frames_work=None, progress=None):
+                body_mode="head_only", person_masks=None, person_colors=False, person_hues=False, frames_work=None,
+                progress=None, body_fit_steps=80, sam3d_body_model=None, run_hand_refinement=True):
         """`person_masks` (Python callers, e.g. the Mesh Picker): up to 4 masks instead of person_1/2_mask.
         `person_colors`: each person in its own palette (blue, red, green, gold) instead of the color_mode.
         `person_hues`: tint silky_blue or flat_gray by person. Studio blue stays uniform."""
@@ -1671,7 +1673,7 @@ class MFM_GNMExtractMultiPerson:
         masks = _person_masks(list(person_masks) if person_masks else [person_1_mask, person_2_mask], T, W_s, H_s)
         paths = _fit_people(frames_work, fps, max_people if masks is None else len(masks), cal_steps, temp_steps,
                             fast_landmarks, float(expression_freedom), float(temporal_smoothing), True,
-                            progress.sub(0.0, 0.85), masks=masks, shot_cuts=bool(shot_cuts))
+                            progress.sub(0.0, 0.70 if body_mode == "gnm_body" else 0.85), masks=masks, shot_cuts=bool(shot_cuts))
         verts = [_pose_vertices(str(p), identity_mode, float(prior_std), int(prior_seed) + k, 1.0, "", True, None)
                  for k, p in enumerate(paths)]
         if when_lost == "hide":
@@ -1681,7 +1683,19 @@ class MFM_GNMExtractMultiPerson:
         d = np.load(paths[0])
         fx = float(d["intrinsics"][0, 0])
         opts = _opts(render_options)
-        if mhr_pose_data is not None:
+        if body_mode == "gnm_body":
+            mo, ov = _draw_people_gnm_body(
+                paths, verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues,
+                mhr_pose_data=mhr_pose_data, masks=masks, identity_mode=identity_mode,
+                prior_std=float(prior_std), prior_seed=int(prior_seed), fit_steps=int(body_fit_steps),
+                sam3d_body_model=sam3d_body_model, run_hand_refinement=bool(run_hand_refinement),
+                progress=progress.sub(0.70, 0.99),
+            )
+        elif mhr_pose_data is not None or body_mode == "mhr_merge":
+            if mhr_pose_data is None:
+                from . import gnm_body as _gnm_body
+                mhr_pose_data = _gnm_body.run_sam3d_body(frames_work, masks=masks, model_file=sam3d_body_model,
+                                                         run_hand_refinement=bool(run_hand_refinement))
             mo, ov = _draw_people_with_bodies(verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues,
                                               mhr_pose_data, float(body_neck_cut))
         else:
@@ -2033,11 +2047,159 @@ class MFM_ReferencePictures:
         return (self._letterbox(pics), len(pics), self._letterbox(both))
 
 
+def _draw_people_gnm_body(paths, head_verts, fx, W_s, H_s, frames_work, opts, person_colors, person_hues,
+                          mhr_pose_data=None, masks=None, identity_mode="original", prior_std=0.80, prior_seed=42,
+                          fit_steps=80, expression_scale=1.0, sam3d_body_model=None, run_hand_refinement=True,
+                          progress=None):
+    """Fit and render 1..N people as 100% unified GNM v4 Body + Face meshes in PyTorch."""
+    from . import gnm_body
+
+    progress = progress or _Progress()
+    if mhr_pose_data is None:
+        mhr_pose_data = gnm_body.run_sam3d_body(
+            frames_work, masks=masks, model_file=sam3d_body_model,
+            run_hand_refinement=run_hand_refinement, progress=progress.sub(0.0, 0.45),
+        )
+    mm = _comfy_mm()
+    dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    body_model = gnm_body.load_gnm_body(CACHE_DIR, device=dev)
+    head_topo = _topology()
+    tracks = gnm_body.match_mhr_tracks(mhr_pose_data, head_verts, fx, W_s, H_s)
+    bverts_list, bfocal_list, bvalid_list = [], [], []
+    n = len(paths)
+    for k, (p, hv, tr) in enumerate(zip(paths, head_verts, tracks)):
+        p_sub = progress.sub(0.45 + 0.50 * k / max(1, n), 0.45 + 0.50 * (k + 1) / max(1, n))
+        bv, _ = gnm_body.fit_gnm_body(
+            body_model, tr, W_s, H_s,
+            head_npz_path=str(p), head_verts_cam=hv, head_topo=head_topo,
+            fit_steps=fit_steps, identity_mode=identity_mode, prior_std=prior_std,
+            prior_seed=int(prior_seed) + k, expression_scale=expression_scale, progress=p_sub,
+        )
+        bverts_list.append(bv)
+        bfocal_list.append(tr["focal"])
+        bvalid_list.append(tr["valid"])
+    mo, ov = gnm_body.draw_people_gnm_body(
+        body_model, bverts_list, bfocal_list, bvalid_list, W_s, H_s, frames_work,
+        opts, person_colors=person_colors, person_hues=person_hues, device=dev,
+    )
+    progress(1.0)
+    return mo, ov
+
+
+class MFM_GNMBodyFaceExtract:
+    """Extract a 100% unified GNM v4 Body + Face mesh video in native PyTorch (auto-runs SAM 3D Body if needed)."""
+
+    CATEGORY = "MFM / FaceMotion"
+    FUNCTION = "extract"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS", "MFM_BODY_PARAMS", "FLOAT")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params", "body_params", "fps")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        from . import gnm_body
+
+        color_modes = list(dict.fromkeys(["gnm_studio", "per_person", *mfm_render.COLOR_MODES]))
+        return {
+            "required": {
+                "images": ("IMAGE", {"tooltip": "Driving video frames (e.g. from VHS Load Video)."}),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.001}),
+                "color_mode": (color_modes, {"default": "gnm_studio", "tooltip": "gnm_studio: uniform studio blue (Face Motion 512p look). per_person: pastel blue palette."}),
+                "cal_steps": ("INT", {"default": 150, "min": 50, "max": 1000, "step": 50}),
+                "temp_steps": ("INT", {"default": 200, "min": 50, "max": 1200, "step": 50}),
+                "body_fit_steps": ("INT", {"default": 80, "min": 20, "max": 600, "step": 20, "tooltip": "PyTorch GPU fitting steps for GNM Body skeleton, joints and translation."}),
+                "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64}),
+                "fast_landmarks": ("BOOLEAN", {"default": True}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False}),
+            },
+            "optional": {
+                "sam3d_body_model": (gnm_body.sam3d_body_choices(), {"tooltip": "Built-in ComfyUI SAM 3D Body checkpoint used when mhr_pose_data is not connected."}),
+                "mhr_pose_data": ("MHR_POSE_DATA", {"tooltip": "Optional precomputed SAM 3D Body prediction on the same video (skips auto-running SAM 3D Body)."}),
+                "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Optional mesh look overrides (head_cut is always kept full-body)."}),
+                "identity_mode": (["original", "clean_prior"], {"default": "original", "tooltip": "original: fitted skeleton with neutral surface shape. clean_prior: randomizes body/face/hand/teeth/eyes surface modes with N(0, prior_std)."}),
+                "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
+                "expression_freedom": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 100.0, "step": 0.5}),
+                "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1}),
+                "expression_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.5, "step": 0.05}),
+                "run_hand_refinement": ("BOOLEAN", {"default": True, "tooltip": "Run SAM 3D Body hand refinement when auto-extracting body pose."}),
+                "mesh_background": (["black", "white", "gray"], {"default": "black"}),
+                "person_mask": ("MASK", {"tooltip": "Optional tracking mask for the subject (selects both face and body)."}),
+            },
+        }
+
+    def extract(self, images, fps, color_mode="gnm_studio", cal_steps=150, temp_steps=200, body_fit_steps=80,
+                max_width=768, fast_landmarks=True, keep_models_loaded=False, sam3d_body_model=None,
+                mhr_pose_data=None, render_options=None, identity_mode="original", prior_std=0.80, prior_seed=42,
+                expression_freedom=1.0, temporal_smoothing=1.0, expression_scale=1.0, run_hand_refinement=True,
+                mesh_background="black", person_mask=None):
+        from . import gnm_body
+
+        progress = _Progress()
+        T_out, H, W = images.shape[:3]
+        W_s, H_s = _work_size(W, H, max_width)
+        frames_work = _tensor_to_uint8(images, (W_s, H_s))
+        T = T_out
+        if frames_work.shape[0] == 1:
+            frames_work, T = np.concatenate([frames_work, frames_work]), 2
+            if person_mask is not None and person_mask.ndim == 3 and person_mask.shape[0] == 1:
+                person_mask = person_mask.expand(2, *person_mask.shape[1:])
+        masks = _person_masks([person_mask], T, W_s, H_s) if person_mask is not None else None
+
+        paths = _fit_people(
+            frames_work, fps, 1, cal_steps, temp_steps, fast_landmarks,
+            float(expression_freedom), float(temporal_smoothing), True,
+            progress.sub(0.0, 0.55), masks=masks, shot_cuts=True,
+        )
+        head_verts = _pose_vertices(str(paths[0]), identity_mode, float(prior_std), int(prior_seed),
+                                    float(expression_scale), "", True, None)
+        if not keep_models_loaded:
+            _WORKER.stop()
+
+        if mhr_pose_data is None:
+            mhr_pose_data = gnm_body.run_sam3d_body(
+                frames_work, masks=masks, model_file=sam3d_body_model,
+                run_hand_refinement=bool(run_hand_refinement), progress=progress.sub(0.55, 0.78),
+            )
+        d = np.load(paths[0])
+        fx = float(d["intrinsics"][0, 0])
+        mm = _comfy_mm()
+        dev = mm.get_torch_device() if mm is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        body_model = gnm_body.load_gnm_body(CACHE_DIR, device=dev)
+        tracks = gnm_body.match_mhr_tracks(mhr_pose_data, [head_verts], fx, W_s, H_s)
+        bverts, bparams = gnm_body.fit_gnm_body(
+            body_model, tracks[0], W_s, H_s,
+            head_npz_path=str(paths[0]), head_verts_cam=head_verts, head_topo=_topology(),
+            fit_steps=int(body_fit_steps), identity_mode=identity_mode, prior_std=float(prior_std),
+            prior_seed=int(prior_seed), expression_scale=float(expression_scale),
+            progress=progress.sub(0.78, 0.96),
+        )
+        opts_dict = {**(render_options or {}), "color_mode": color_mode, "mesh_background": mesh_background}
+        opts = _opts(opts_dict)
+        mo, ov = gnm_body.draw_people_gnm_body(
+            body_model, [bverts], [tracks[0]["focal"]], [tracks[0]["valid"]],
+            W_s, H_s, frames_work, opts, person_colors=(color_mode == "per_person"),
+            person_hues=False, device=dev,
+        )
+        out_npz = Path(paths[0]).with_name("gnm_body_params.npz")
+        np.savez_compressed(out_npz, **{k: v for k, v in bparams.items() if isinstance(v, np.ndarray)})
+        mfm_params = {"npz_path": str(paths[0]), "frame_count": T_out, "size": (W_s, H_s), "fps": float(fps)}
+        body_params = {
+            "npz_path": str(out_npz),
+            "frame_count": T_out,
+            "size": (W_s, H_s),
+            "fps": float(fps),
+            "mean_core_joint_error_cm": float(bparams["mean_core_joint_error_cm"]),
+        }
+        progress(1.0)
+        return (_uint8_to_tensor(mo[:T_out]), _uint8_to_tensor(ov[:T_out]), mfm_params, body_params, float(fps))
+
+
 NODE_CLASS_MAPPINGS = {
     "MFM_DialogueGuard": MFM_DialogueGuard,
     "MFM_SplitPeople": MFM_SplitPeople,
     "MFM_MergePeople": MFM_MergePeople,
     "MFM_GNMExtractVideo": MFM_GNMExtractVideo,
+    "MFM_GNMBodyFaceExtract": MFM_GNMBodyFaceExtract,
     "MFM_GNMIdentitySwap": MFM_GNMIdentitySwap,
     "MFM_GNMLandmarks2D": MFM_GNMLandmarks2D,
     "MFM_GNMMeshOptions": MFM_GNMMeshOptions,
@@ -2061,6 +2223,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MFM_SplitPeople": "MFM Split People",
     "MFM_MergePeople": "MFM Merge People",
     "MFM_GNMExtractVideo": "MFM GNM v4 Extract (Video → Mesh + Params)",
+    "MFM_GNMBodyFaceExtract": "MFM GNM v4 Body + Face Extract (100% GNM)",
     "MFM_GNMIdentitySwap": "MFM GNM v4 Identity Swap / Re-Render",
     "MFM_GNMLandmarks2D": "MFM GNM v4 Wireframe Landmarks 2D",
     "MFM_GNMMeshOptions": "MFM GNM v4 Mesh Options",

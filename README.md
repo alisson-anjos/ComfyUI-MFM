@@ -7,6 +7,7 @@ ComfyUI nodes that turn a video into a tracked **3D head mesh** with **Google GN
 - bake a face photo onto it;
 - draw it over the heads of the original video;
 - track several people at once;
+- extract a **100% unified GNM v4 Body + Face** mesh (37,105 vertices, body + hands + face + 383 expressions, zero neck seam, native PyTorch);
 - merge it with a full **MHR body** from ComfyUI's native SAM 3D Body.
 
 The meshes work as guides for any video model or ControlNet-style workflow. Nothing here depends on a specific video model.
@@ -27,6 +28,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
 | `08_wireframe_landmarks` | Google's 729-point face wireframe |
 | `09_vlm_pictures_and_key_frames` | Reference pictures + a few key frames batched for a VLM |
 | `10_vlm_auto_refine` | **Untested (experimental).** A VLM (Molmo-3 from [SuperSAM](https://github.com/alisson-anjos/SuperSAM)) fixes the mesh with the Face Editor's controls, then the editor shows its keys. Model: [download `supersam_molmo3_4b_int8_convrot.safetensors`](https://huggingface.co/Alissonerdx/SuperSAM/resolve/main/unified/supersam_molmo3_4b_int8_convrot.safetensors) (7.5 GB) into `models/checkpoints` |
+| `11_gnm_body_and_face` | 100% unified GNM v4 Body + Face mesh (37,105 verts, PyTorch, zero neck seam) |
 
 ## Install
 
@@ -37,7 +39,7 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
    ~/.venvs/gnm_v4/bin/pip install -r requirements-gnm.txt
    ```
    The nodes find `~/.venvs/gnm_v4` on their own (`Scripts\python.exe` on Windows). To use another interpreter, set `MFM_GNM_PYTHON=/path/to/python`.
-3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache); each file is logged as `[MFM] Downloading ...` / `[MFM] Downloaded ...`. Workflow 07 also needs ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
+3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache); each file is logged as `[MFM] Downloading ...` / `[MFM] Downloaded ...`. GNM v4 Body (`gnm_body_v4_0.npz`, ~79 MB, Apache-2.0) also downloads automatically into `ComfyUI/models/mfm_gnm_v4/` the first time you run `MFM_GNMBodyFaceExtract` or `body_mode = gnm_body`. Workflows `07` and `11` (and Mesh Picker `body_mode = gnm_body`) also use ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
 
 4. **Disk use.** The video frames are handed to the GNM worker through RAM (`/dev/shm` on Linux/WSL), so a full disk does not stop the nodes. Fits (a few MB each, slow to redo) and posed vertices (float16, quick to redo) are cached in the system temp folder (`comfyui_mfm_cache`), trimmed to **2 GB**: posed vertices go first, then the oldest fits. Set `MFM_CACHE_MAX_GB` to change the limit (`0` keeps only the current job).
 
@@ -132,7 +134,7 @@ The node loads its model itself (`sam_model`, from `models/checkpoints`, kept lo
    - With **auto** on (off by default), a changed pick applies the chosen mode by itself.
 4. Run the workflow for the meshes; the scrubber then shows them over the video. No mesh where a person's mask is empty (`when_lost = hide`).
 
-Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode` is the look (it overrides the Mesh Options `color_mode`): `per_person` (default) is the look of the multi-person training guides (each person in its own soft palette: blue, red, green, gold, under a soft key light), or any look (`gnm_studio`, `silky_blue`, `flat_gray`, `regions`, `normals`). **`gnm_studio` always uses the same blue and soft studio lighting for everyone**, even with `person_colors` on. Use this uniform blue look for Face Motion V3 512 regardless of the number of people. That toggle tints `silky_blue` and `flat_gray` by person. With nobody picked it behaves like the multi-person extractor (up to two faces of the first frame, left to right).
+Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `person_1_mask` / `person_2_mask`, a `report` and the input `fps` (to wire straight into Create Video). All the multi-person extractor's settings are on the node; `color_mode` is the look (it overrides the Mesh Options `color_mode`): `per_person` (default) is the look of the multi-person training guides (each person in its own soft palette: blue, red, green, gold, under a soft key light), or any look (`gnm_studio`, `silky_blue`, `flat_gray`, `regions`, `normals`). **`gnm_studio` always uses the same blue and soft studio lighting for everyone**, even with `person_colors` on. Use this uniform blue look for Face Motion V3 512 regardless of the number of people. That toggle tints `silky_blue` and `flat_gray` by person. With nobody picked it behaves like the multi-person extractor (up to max_people faces of the first frame, left to right; defaults to 1, or wire MFM Reference Pictures' count to follow 1 or 2 references).
 
 #### Picker guides and datasets
 
@@ -140,6 +142,8 @@ Outputs `mesh_only`, `mesh_overlay`, `people`, `people_count`, the tracked `pers
 - `identity_marker` defaults to `off`. For experimental guides, `edge` outlines person 1 in yellow and person 2 in red. `numbering` draws a digit on each visible head. Connect `people` and the caption to MFM Mesh Marker Caption when conditioning on `mesh_only`. Leave markers off for the original V3 512 style.
 - `reference_count` on MFM Mesh Marker Caption (optional, from MFM Reference Pictures `count`): with one reference picture the caption keeps only `<Subject 1>` / `<Picture 1>`. A second subject the VLM saw in the guide is folded into `<Subject 1>` and its definition is removed, so the generated person follows Picture 1.
 - `mhr_pose_data` (optional, from Run SAM3D Body Prediction on the same video): every picked person gets the full MHR body with the GNM head on it, rendered as one mesh with one depth buffer, so hands in front of faces and people in front of each other are drawn correctly. Bodies are matched to heads on every frame by where their heads project. `body_neck_cut` sets where the MHR head is removed (raise it if a gap shows at the neck). The Face Editor does not redraw the bodies yet.
+- `max_people` (optional, defaults to `1`): maximum number of people to segment and mesh (`1` or `2`). Wire `MFM Reference Pictures`' `count` here so 1-person runs never auto-detect a background face when nobody is picked.
+- `body_mode` (optional, defaults to `head_only`): set to `gnm_body` to generate a **100% unified GNM v4 Body + Face** mesh (37,105 vertices, zero neck seam, fitted in PyTorch inside ComfyUI; auto-runs built-in SAM 3D Body if `mhr_pose_data` is not connected, downloading `gnm_body_v4_0.npz` ~79 MB on first use into `models/mfm_gnm_v4/`). Use `mhr_merge` for the legacy MHR body + GNM head cut merge. Standalone single-person node: **MFM GNM v4 Body + Face Extract (100% GNM)** (`MFM_GNMBodyFaceExtract`).
 - `landmarks_2d` defaults to `off`. Choose `data_only` to export `landmarks_json` without rendering. Green and TURBO also output `landmarks_image` on black. These are tracked observations before mesh edits.
 - The JSON includes working width, height, fps and one track per Picker slot. Each frame has 729 pixel coordinates (x right, y down, origin at top left) and weights. Missing faces are null. When available, `edges` indexes the 729 points and `landmark_indices` maps them to GNM vertices. Keep the original NPZ files for full precision.
 
@@ -225,6 +229,13 @@ A vision-language model fixes the mesh by itself, with the Face Editor's control
 - `max_new_tokens` (default 768): a reply cut in the middle of its JSON is asked again once with twice as many. `thinking` turns on the thinking mode of CLIP models that have one (Qwen3.5...): slower, often more careful, and at least 4096 tokens are used. Molmo-3 has no thinking mode.
 - The node shows live what the model sees, its reply as it types and each action, with **Pause**, **Resume** and **Stop**. The `edits` output goes to the Face Editor's `edits` input.
 
+### MFM GNM v4 Body + Face Extract (100% GNM) (`MFM_GNMBodyFaceExtract`)
+Fits a **100% unified GNM v4 Body + Face** mesh (37,105 vertices, 64 control joints + 24 swing-twist helpers = 88 LBS deformation joints: body, hands, fingers, head, eyes, teeth, gums and tongue — zero MHR triangles and zero neck seam) directly on GPU in ComfyUI's PyTorch, with no JAX worker changes or TensorFlow dependency.
+- Auto-runs ComfyUI's built-in **SAM 3D Body** (`sam_3d_body_dinov3_bf16.safetensors` in `models/detection/`) for 3D body and hand keypoints, or accepts an optional precomputed `mhr_pose_data` input. Unloads SAM 3D Body from VRAM right after prediction.
+- Transfers all **383 facial expression dimensions**, eye gaze rotations, and 3D head alignment directly from GNM Head.
+- Supports `color_mode` (`gnm_studio`, `per_person`, etc.), `body_fit_steps` (default `80`), `identity_mode` (`original` / `clean_prior`), `run_hand_refinement`, `mesh_background`, and optional `person_mask`.
+- Outputs: `mesh_only`, `mesh_overlay`, `mfm_params`, `body_params` and `fps`.
+
 ### MFM Body (SAM 3D Body / MHR) + GNM Head (`MFM_BodyHeadMerge`)
 A full-body mesh. It takes `mhr_pose_data` from ComfyUI's native *SAM 3D Body* prediction and `mfm_params` from Extract, both run on the same video.
 - `unified_3d` (default): the GNM head moves into the body's camera space and both are rendered as one mesh. There is one depth buffer, so a hand in front of the face is drawn correctly.
@@ -274,7 +285,7 @@ Formats prompts in the caption layout of the MiniMax-H3 FaceMotion LoRAs: the `f
 
 ## Licenses
 
-- GNM v4 (`google-gnm`) and its weights come under Google's terms.
+- GNM v4 (`google-gnm`) and its weights come under Google's terms. GNM Body v4 (`gnm_body.npz`) is Apache-2.0.
 - MHR is Apache-2.0.
 - This repository's code is Apache-2.0 (see LICENSE). No model weights are included.
 - The SAM 3D Body weights have their own license.
