@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-mfm"
-version = "0.11.0"
+version = "0.12.0"
 description = "Mesh Face Motion: Google GNM v4 3D head and full-body meshes from video in ComfyUI. Extract, GNM Body + Face (PyTorch), retarget to a picture, identity swap, texture bake, head-over-video guides, multi-person, and MHR body + GNM head."
 readme = "README.md"
 license = {file = "LICENSE"}
