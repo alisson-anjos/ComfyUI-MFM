@@ -905,7 +905,7 @@ class MFM_MeshPicker:
         base = MFM_GNMExtractMultiPerson.INPUT_TYPES()
         req = dict(base["required"])
         req.pop("max_people")
-        opt = {k: v for k, v in base["optional"].items() if k not in ("person_1_mask", "person_2_mask", "body_mode", "hands_mode", "landmark_model", "gmr_expression_init")}
+        opt = {k: v for k, v in base["optional"].items() if k not in ("person_1_mask", "person_2_mask", "body_mode", "hands_mode", "landmark_model", "gmr_expression_init", "backend")}
         return {
             "required": {
                 "images": req.pop("images"),
@@ -930,6 +930,7 @@ class MFM_MeshPicker:
                 "hands_mode": (["full", "auto", "relaxed_down"], {"default": "full", "tooltip": "GNM Body hand/arm handling. full (default): tracks both arms and hands with anatomical finger limits and 2-stage palm/finger alignment. auto: relaxes arms straight down when elbows/hands are off-screen or hugging the bottom border (prevents phantom hands in bust/podcast close-ups). relaxed_down: always keeps arms relaxed straight down at sides for clean head+shoulders+chest close-ups."}),
                 "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
                 "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
+                "backend": (["pytorch", "jax"], {"default": "pytorch", "tooltip": "pytorch (default): runs 100% natively in ComfyUI's PyTorch + ai-edge-litert (no separate venv). jax: legacy separate ~/.venvs/gnm_v4 subprocess worker."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -937,7 +938,7 @@ class MFM_MeshPicker:
     def pick(self, images, fps, sam_model, prompt, threshold, color_mode="per_person", person_colors=True, selection="{}",
              unload_model=True, super_sam_pipe=None, mesh_background="black", identity_marker="off", landmarks_2d="off",
              max_people=1, body_mode="head_only", hands_mode="full", landmark_model="edge_xxs", gmr_expression_init=False,
-             unique_id=None, **kw):
+             backend="pytorch", unique_id=None, **kw):
         status = _Status(unique_id)
         state = parse_state(selection)
         T = int(images.shape[0])
@@ -979,7 +980,8 @@ class MFM_MeshPicker:
                 images, fps, len(masks) if masks else limit, person_masks=masks or None,
                 person_colors=color_mode == "per_person", person_hues=bool(person_colors) and color_mode in ("silky_blue", "flat_gray"),
                 body_mode=body_mode, hands_mode=hands_mode, landmark_model=landmark_model,
-                gmr_expression_init=bool(gmr_expression_init), progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
+                gmr_expression_init=bool(gmr_expression_init), backend=str(backend),
+                progress=_StatusProgress(status).sub(0.35, 0.97), **kw)
             # A picker canvas is local to mesh_only, not part of the track data.
             if ppl.get("render_options"):
                 ppl["render_options"].pop("mesh_background", None)

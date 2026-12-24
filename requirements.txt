@@ -1,3 +1,5 @@
-# ComfyUI side (the nodes and the PyTorch renderer). PyTorch comes with ComfyUI.
+# Runs natively inside ComfyUI's own Python environment (no separate JAX venv needed). PyTorch comes with ComfyUI.
 numpy
 opencv-python
+scipy
+ai-edge-litert

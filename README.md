@@ -32,16 +32,15 @@ Every workflow below is in [`example_workflows/`](example_workflows). Drag one i
 
 ## Install
 
-1. **The nodes.** Clone this folder into `ComfyUI/custom_nodes/` and install `requirements.txt` into ComfyUI's Python (only `numpy` and `opencv-python`; PyTorch comes with ComfyUI).
-2. **The GNM worker venv.** The fitter uses JAX, so it runs in its own venv to keep it away from ComfyUI's PyTorch:
+1. **The nodes.** Clone this folder into `ComfyUI/custom_nodes/` and install `requirements.txt` into ComfyUI's Python (`numpy`, `opencv-python`, `scipy`, `ai-edge-litert`; PyTorch comes with ComfyUI):
    ```bash
-   python3.12 -m venv ~/.venvs/gnm_v4
-   ~/.venvs/gnm_v4/bin/pip install -r requirements-gnm.txt
+   pip install -r requirements.txt
    ```
-   The nodes find `~/.venvs/gnm_v4` on their own (`Scripts\python.exe` on Windows). To use another interpreter, set `MFM_GNM_PYTHON=/path/to/python`.
-3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/` (with the JAX compile cache); each file is logged as `[MFM] Downloading ...` / `[MFM] Downloaded ...`. Selecting `landmark_model = vit_large` also auto-downloads Google's GLR v4 ViT-Large checkpoint (~1.6 GB) on first use into the same folder. GNM v4 Body (`gnm_body_v4_0.npz`, ~79 MB, Apache-2.0) downloads automatically into `ComfyUI/models/mfm_gnm_v4/` the first time you run `MFM_GNMBodyFaceExtract` or `body_mode = gnm_body`. Workflows `07` and `11` (and Mesh Picker `body_mode = gnm_body`) also use ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
+   Everything now runs **100% natively inside ComfyUI's own Python environment** (PyTorch CUDA/CPU for fitting & posing, lightweight CPU/XNNPACK `ai-edge-litert` for landmark & GMR `.tflite` inference) — **no separate venv, JAX, or TensorFlow required**.
+2. **Legacy JAX / Mitsuba backend (optional).** Extraction nodes include an optional `backend` dropdown (`pytorch` by default, or `jax` for the legacy separate `~/.venvs/gnm_v4` worker installed from `requirements-gnm.txt`). You can also set `MFM_BACKEND=jax` globally or choose `renderer = mitsuba_cpu`. If `ai-edge-litert` isn't installed in ComfyUI's Python yet and `~/.venvs/gnm_v4` (or `MFM_GNM_PYTHON`) is present, ComfyUI-MFM automatically warns once and falls back to the legacy JAX worker.
+3. **Models.** The GNM v4 weights download on first use into `ComfyUI/models/mfm_gnm_v4/gnm_cache/`; each file is logged as `[MFM] Downloading ...` / `[MFM] Downloaded ...`. Selecting `landmark_model = vit_large` also auto-downloads Google's GLR v4 ViT-Large checkpoint (~1.6 GB) on first use into the same folder. GNM v4 Body (`gnm_body_v4_0.npz`, ~79 MB, Apache-2.0) downloads automatically into `ComfyUI/models/mfm_gnm_v4/` the first time you run `MFM_GNMBodyFaceExtract` or `body_mode = gnm_body`. Workflows `07` and `11` (and Mesh Picker `body_mode = gnm_body`) also use ComfyUI's SAM 3D Body checkpoint in `models/detection/`.
 
-4. **Disk use.** The video frames are handed to the GNM worker through RAM (`/dev/shm` on Linux/WSL), so a full disk does not stop the nodes. Fits (a few MB each, slow to redo) and posed vertices (float16, quick to redo) are cached in the system temp folder (`comfyui_mfm_cache`), trimmed to **2 GB**: posed vertices go first, then the oldest fits. Set `MFM_CACHE_MAX_GB` to change the limit (`0` keeps only the current job).
+4. **Disk use.** Fits (a few MB each, slow to redo) and posed vertices (float16, quick to redo) are cached in the system temp folder (`comfyui_mfm_cache`), trimmed to **2 GB**: posed vertices go first, then the oldest fits. Set `MFM_CACHE_MAX_GB` to change the limit (`0` keeps only the current job).
 
 Restart ComfyUI after installing or updating.
 

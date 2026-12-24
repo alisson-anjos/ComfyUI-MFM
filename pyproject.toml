@@ -1,12 +1,12 @@
 [project]
 name = "comfyui-mfm"
-version = "0.12.0"
+version = "0.13.0"
 description = "Mesh Face Motion: Google GNM v4 3D head and full-body meshes from video in ComfyUI. Extract, GNM Body + Face (PyTorch), retarget to a picture, identity swap, texture bake, head-over-video guides, multi-person, and MHR body + GNM head."
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
-# ComfyUI-side dependencies only. The GNM fitter runs in its own venv: see requirements-gnm.txt and the README.
-dependencies = ["numpy", "opencv-python"]
+# Runs natively inside ComfyUI's own Python environment (PyTorch + ai-edge-litert). No separate JAX venv required.
+dependencies = ["numpy", "opencv-python", "scipy", "ai-edge-litert"]
 classifiers = ["Operating System :: OS Independent"]
 
 [project.urls]

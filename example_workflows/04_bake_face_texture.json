@@ -1,621 +1,624 @@
 {
- "id": "04_bake_face_texture",
- "revision": 0,
- "last_node_id": 11,
- "last_link_id": 11,
- "nodes": [
-  {
-   "id": 1,
-   "type": "LoadImage",
-   "pos": [
-    0,
-    0
-   ],
-   "size": [
-    320,
-    360
-   ],
-   "flags": {},
-   "order": 0,
-   "mode": 0,
-   "inputs": [],
-   "outputs": [
+  "id": "04_bake_face_texture",
+  "revision": 0,
+  "last_node_id": 11,
+  "last_link_id": 11,
+  "nodes": [
     {
-     "name": "IMAGE",
-     "type": "IMAGE",
-     "links": [
-      1
-     ]
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [
+        0,
+        0
+      ],
+      "size": [
+        320,
+        360
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Load face photo"
     },
     {
-     "name": "MASK",
-     "type": "MASK",
-     "links": null
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "LoadImage",
-    "cnr_id": "comfy-core"
-   },
-   "widgets_values": [
-    "example.png",
-    "image"
-   ],
-   "title": "Load face photo"
-  },
-  {
-   "id": 2,
-   "type": "MFM_GNMBakeTexture",
-   "pos": [
-    360,
-    0
-   ],
-   "size": [
-    340,
-    220
-   ],
-   "flags": {},
-   "order": 1,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "reference_image",
-     "type": "IMAGE",
-     "link": 1
-    }
-   ],
-   "outputs": [
-    {
-     "name": "texture",
-     "type": "MFM_TEXTURE",
-     "links": [
-      4
-     ]
+      "id": 2,
+      "type": "MFM_GNMBakeTexture",
+      "pos": [
+        360,
+        0
+      ],
+      "size": [
+        340,
+        220
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "reference_image",
+          "type": "IMAGE",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "texture",
+          "type": "MFM_TEXTURE",
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "uv_map",
+          "type": "IMAGE",
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "preview",
+          "type": "IMAGE",
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "reference_params",
+          "type": "MFM_PARAMS",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MFM_GNMBakeTexture",
+        "cnr_id": "comfyui-mfm"
+      },
+      "widgets_values": [
+        1024,
+        true,
+        1024,
+        300,
+        false
+      ]
     },
     {
-     "name": "uv_map",
-     "type": "IMAGE",
-     "links": [
-      3
-     ]
+      "id": 3,
+      "type": "PreviewImage",
+      "pos": [
+        360,
+        260
+      ],
+      "size": [
+        340,
+        300
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "PreviewImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [],
+      "title": "Preview (photo | fit | textured mesh)"
     },
     {
-     "name": "preview",
-     "type": "IMAGE",
-     "links": [
-      2
-     ]
+      "id": 4,
+      "type": "PreviewImage",
+      "pos": [
+        360,
+        600
+      ],
+      "size": [
+        340,
+        340
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "PreviewImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [],
+      "title": "UV map"
     },
     {
-     "name": "reference_params",
-     "type": "MFM_PARAMS",
-     "links": null
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "MFM_GNMBakeTexture",
-    "cnr_id": "comfyui-mfm"
-   },
-   "widgets_values": [
-    1024,
-    true,
-    1024,
-    300,
-    false
-   ]
-  },
-  {
-   "id": 3,
-   "type": "PreviewImage",
-   "pos": [
-    360,
-    260
-   ],
-   "size": [
-    340,
-    300
-   ],
-   "flags": {},
-   "order": 2,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "link": 2
-    }
-   ],
-   "outputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "links": null
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "PreviewImage",
-    "cnr_id": "comfy-core"
-   },
-   "widgets_values": [],
-   "title": "Preview (photo | fit | textured mesh)"
-  },
-  {
-   "id": 4,
-   "type": "PreviewImage",
-   "pos": [
-    360,
-    600
-   ],
-   "size": [
-    340,
-    340
-   ],
-   "flags": {},
-   "order": 3,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "link": 3
-    }
-   ],
-   "outputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "links": null
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "PreviewImage",
-    "cnr_id": "comfy-core"
-   },
-   "widgets_values": [],
-   "title": "UV map"
-  },
-  {
-   "id": 5,
-   "type": "MFM_GNMMeshOptions",
-   "pos": [
-    740,
-    0
-   ],
-   "size": [
-    340,
-    300
-   ],
-   "flags": {},
-   "order": 4,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "texture",
-     "type": "MFM_TEXTURE",
-     "link": 4,
-     "shape": 7
-    }
-   ],
-   "outputs": [
-    {
-     "name": "render_options",
-     "type": "MFM_RENDER_OPTS",
-     "links": [
-      8
-     ]
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "MFM_GNMMeshOptions",
-    "cnr_id": "comfyui-mfm"
-   },
-   "widgets_values": [
-    "head",
-    true,
-    false,
-    true,
-    true,
-    "silky_blue",
-    true,
-    3,
-    "gpu"
-   ]
-  },
-  {
-   "id": 6,
-   "type": "LoadVideo",
-   "pos": [
-    740,
-    340
-   ],
-   "size": [
-    320,
-    400
-   ],
-   "flags": {},
-   "order": 5,
-   "mode": 0,
-   "inputs": [],
-   "outputs": [
-    {
-     "name": "VIDEO",
-     "type": "VIDEO",
-     "links": [
-      5
-     ]
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "LoadVideo",
-    "cnr_id": "comfy-core"
-   },
-   "widgets_values": [
-    "example.mp4"
-   ],
-   "title": "Load video to drive the textured face"
-  },
-  {
-   "id": 7,
-   "type": "GetVideoComponents",
-   "pos": [
-    740,
-    780
-   ],
-   "size": [
-    320,
-    90
-   ],
-   "flags": {},
-   "order": 6,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "video",
-     "type": "VIDEO",
-     "link": 5
-    }
-   ],
-   "outputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "links": [
-      6
-     ]
+      "id": 5,
+      "type": "MFM_GNMMeshOptions",
+      "pos": [
+        740,
+        0
+      ],
+      "size": [
+        340,
+        300
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "texture",
+          "type": "MFM_TEXTURE",
+          "link": 4,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "render_options",
+          "type": "MFM_RENDER_OPTS",
+          "links": [
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MFM_GNMMeshOptions",
+        "cnr_id": "comfyui-mfm"
+      },
+      "widgets_values": [
+        "head",
+        true,
+        false,
+        true,
+        true,
+        "silky_blue",
+        true,
+        3,
+        "gpu"
+      ]
     },
     {
-     "name": "audio",
-     "type": "AUDIO",
-     "links": null
+      "id": 6,
+      "type": "LoadVideo",
+      "pos": [
+        740,
+        340
+      ],
+      "size": [
+        320,
+        400
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.mp4"
+      ],
+      "title": "Load video to drive the textured face"
     },
     {
-     "name": "fps",
-     "type": "FLOAT",
-     "links": [
+      "id": 7,
+      "type": "GetVideoComponents",
+      "pos": [
+        740,
+        780
+      ],
+      "size": [
+        320,
+        90
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": null
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [
+            7,
+            10
+          ]
+        },
+        {
+          "name": "bit_depth",
+          "type": "COMBO",
+          "links": null
+        },
+        {
+          "name": "color_space",
+          "type": "COMBO",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 8,
+      "type": "MFM_GNMExtractVideo",
+      "pos": [
+        1120,
+        0
+      ],
+      "size": [
+        360,
+        380
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "render_options",
+          "type": "MFM_RENDER_OPTS",
+          "link": 8,
+          "shape": 7
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "mesh_only",
+          "type": "IMAGE",
+          "links": [
+            9
+          ]
+        },
+        {
+          "name": "mesh_overlay",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "name": "mfm_params",
+          "type": "MFM_PARAMS",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MFM_GNMExtractVideo",
+        "cnr_id": "comfyui-mfm"
+      },
+      "widgets_values": [
+        24.0,
+        "mesh_only",
+        0.8,
+        42,
+        150,
+        200,
+        768,
+        true,
+        false,
+        "balanced",
+        1.0,
+        1.0,
+        "edge_xxs",
+        false,
+        "pytorch"
+      ]
+    },
+    {
+      "id": 9,
+      "type": "CreateVideo",
+      "pos": [
+        1520,
+        0
+      ],
+      "size": [
+        300,
+        130
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 9
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            11
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        24,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
+      ]
+    },
+    {
+      "id": 10,
+      "type": "SaveVideo",
+      "pos": [
+        1850,
+        0
+      ],
+      "size": [
+        380,
+        420
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 11
+        },
+        {
+          "name": "format",
+          "type": "COMFY_DYNAMICCOMBO_V3",
+          "link": null
+        },
+        {
+          "name": "codec",
+          "type": "COMFY_DYNAMICCOMBO_V3",
+          "link": null,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "MFM/textured_mesh",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 11,
+      "type": "MarkdownNote",
+      "pos": [
+        0,
+        420
+      ],
+      "size": [
+        320,
+        300
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## 4. Bake a face photo into a textured mesh\n\n**MFM GNM v4 Bake Face Texture** fits the head in the photo and bakes the face into the GNM v4 UV map (the hidden side is mirrored).\n- Plug `texture` into **Mesh Options**: every MFM render then shows that face instead of the blue mesh (GPU renderer).\n- `reference_params` can be the `donor_params` of Identity Swap (photo's head shape)."
+      ],
+      "title": "How to use",
+      "color": "#432",
+      "bgcolor": "#653"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      2,
+      2,
+      3,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      2,
+      1,
+      4,
+      0,
+      "IMAGE"
+    ],
+    [
+      4,
+      2,
+      0,
+      5,
+      0,
+      "MFM_TEXTURE"
+    ],
+    [
+      5,
+      6,
+      0,
       7,
-      10
-     ]
-    },
-    {
-     "name": "bit_depth",
-     "type": "COMBO",
-     "links": null
-    },
-    {
-     "name": "color_space",
-     "type": "COMBO",
-     "links": null
+      0,
+      "VIDEO"
+    ],
+    [
+      6,
+      7,
+      0,
+      8,
+      0,
+      "IMAGE"
+    ],
+    [
+      7,
+      7,
+      2,
+      8,
+      2,
+      "FLOAT"
+    ],
+    [
+      8,
+      5,
+      0,
+      8,
+      1,
+      "MFM_RENDER_OPTS"
+    ],
+    [
+      9,
+      8,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      10,
+      7,
+      2,
+      9,
+      2,
+      "FLOAT"
+    ],
+    [
+      11,
+      9,
+      0,
+      10,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        40,
+        80
+      ]
     }
-   ],
-   "properties": {
-    "Node name for S&R": "GetVideoComponents",
-    "cnr_id": "comfy-core"
-   },
-   "widgets_values": []
   },
-  {
-   "id": 8,
-   "type": "MFM_GNMExtractVideo",
-   "pos": [
-    1120,
-    0
-   ],
-   "size": [
-    360,
-    380
-   ],
-   "flags": {},
-   "order": 7,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "link": 6
-    },
-    {
-     "name": "render_options",
-     "type": "MFM_RENDER_OPTS",
-     "link": 8,
-     "shape": 7
-    },
-    {
-     "name": "fps",
-     "type": "FLOAT",
-     "widget": {
-      "name": "fps"
-     },
-     "link": 7
-    }
-   ],
-   "outputs": [
-    {
-     "name": "mesh_only",
-     "type": "IMAGE",
-     "links": [
-      9
-     ]
-    },
-    {
-     "name": "mesh_overlay",
-     "type": "IMAGE",
-     "links": null
-    },
-    {
-     "name": "mfm_params",
-     "type": "MFM_PARAMS",
-     "links": null
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "MFM_GNMExtractVideo",
-    "cnr_id": "comfyui-mfm"
-   },
-   "widgets_values": [
-    24.0,
-    "mesh_only",
-    0.8,
-    42,
-    150,
-    200,
-    768,
-    true,
-    false,
-    "balanced",
-    1.0,
-    1.0
-   ]
-  },
-  {
-   "id": 9,
-   "type": "CreateVideo",
-   "pos": [
-    1520,
-    0
-   ],
-   "size": [
-    300,
-    130
-   ],
-   "flags": {},
-   "order": 8,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "link": 9
-    },
-    {
-     "name": "audio",
-     "type": "AUDIO",
-     "link": null,
-     "shape": 7
-    },
-    {
-     "name": "fps",
-     "type": "FLOAT",
-     "widget": {
-      "name": "fps"
-     },
-     "link": 10
-    }
-   ],
-   "outputs": [
-    {
-     "name": "VIDEO",
-     "type": "VIDEO",
-     "links": [
-      11
-     ]
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "CreateVideo",
-    "cnr_id": "comfy-core"
-   },
-   "widgets_values": [
-    24,
-    "auto",
-    "sRGB",
-    "auto",
-    "none"
-   ]
-  },
-  {
-   "id": 10,
-   "type": "SaveVideo",
-   "pos": [
-    1850,
-    0
-   ],
-   "size": [
-    380,
-    420
-   ],
-   "flags": {},
-   "order": 9,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "video",
-     "type": "VIDEO",
-     "link": 11
-    },
-    {
-     "name": "format",
-     "type": "COMFY_DYNAMICCOMBO_V3",
-     "link": null
-    },
-    {
-     "name": "codec",
-     "type": "COMFY_DYNAMICCOMBO_V3",
-     "link": null,
-     "shape": 7
-    }
-   ],
-   "outputs": [
-    {
-     "name": "video",
-     "type": "VIDEO",
-     "links": null
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "SaveVideo",
-    "cnr_id": "comfy-core"
-   },
-   "widgets_values": [
-    "MFM/textured_mesh",
-    "auto",
-    "auto"
-   ]
-  },
-  {
-   "id": 11,
-   "type": "MarkdownNote",
-   "pos": [
-    0,
-    420
-   ],
-   "size": [
-    320,
-    300
-   ],
-   "flags": {},
-   "order": 10,
-   "mode": 0,
-   "inputs": [],
-   "outputs": [],
-   "properties": {},
-   "widgets_values": [
-    "## 4. Bake a face photo into a textured mesh\n\n**MFM GNM v4 Bake Face Texture** fits the head in the photo and bakes the face into the GNM v4 UV map (the hidden side is mirrored).\n- Plug `texture` into **Mesh Options**: every MFM render then shows that face instead of the blue mesh (GPU renderer).\n- `reference_params` can be the `donor_params` of Identity Swap (photo's head shape)."
-   ],
-   "title": "How to use",
-   "color": "#432",
-   "bgcolor": "#653"
-  }
- ],
- "links": [
-  [
-   1,
-   1,
-   0,
-   2,
-   0,
-   "IMAGE"
-  ],
-  [
-   2,
-   2,
-   2,
-   3,
-   0,
-   "IMAGE"
-  ],
-  [
-   3,
-   2,
-   1,
-   4,
-   0,
-   "IMAGE"
-  ],
-  [
-   4,
-   2,
-   0,
-   5,
-   0,
-   "MFM_TEXTURE"
-  ],
-  [
-   5,
-   6,
-   0,
-   7,
-   0,
-   "VIDEO"
-  ],
-  [
-   6,
-   7,
-   0,
-   8,
-   0,
-   "IMAGE"
-  ],
-  [
-   7,
-   7,
-   2,
-   8,
-   2,
-   "FLOAT"
-  ],
-  [
-   8,
-   5,
-   0,
-   8,
-   1,
-   "MFM_RENDER_OPTS"
-  ],
-  [
-   9,
-   8,
-   0,
-   9,
-   0,
-   "IMAGE"
-  ],
-  [
-   10,
-   7,
-   2,
-   9,
-   2,
-   "FLOAT"
-  ],
-  [
-   11,
-   9,
-   0,
-   10,
-   0,
-   "VIDEO"
-  ]
- ],
- "groups": [],
- "config": {},
- "extra": {
-  "ds": {
-   "scale": 0.75,
-   "offset": [
-    40,
-    80
-   ]
-  }
- },
- "version": 0.4
+  "version": 0.4
 }

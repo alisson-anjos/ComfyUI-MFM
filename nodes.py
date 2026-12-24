@@ -302,7 +302,82 @@ class GNMWorker:
                     self.stop()
 
 
-_WORKER = GNMWorker()
+class _GNMDispatcher:
+    """Runs GNM v4 natively in ComfyUI's PyTorch + LiteRT process by default.
+
+    Falls back to the legacy JAX subprocess worker when:
+    - `backend="jax"` or `MFM_BACKEND=jax` is requested,
+    - the legacy `mitsuba` CPU renderer is requested, or
+    - `ai-edge-litert` is missing in ComfyUI's Python and `~/.venvs/gnm_v4`
+      (or `MFM_GNM_PYTHON`) is available.
+    """
+
+    def __init__(self):
+        from .gnm_native import NativeGNMRunner
+
+        self._native = NativeGNMRunner(_cache_root)
+        self._legacy = GNMWorker()
+        self._warned_fallback = False
+
+    @staticmethod
+    def _has_native_litert() -> bool:
+        import importlib.util
+
+        return importlib.util.find_spec("ai_edge_litert") is not None
+
+    @staticmethod
+    def _has_legacy_venv() -> bool:
+        env_py = os.environ.get("MFM_GNM_PYTHON", "").strip()
+        if env_py and Path(env_py).exists():
+            return True
+        venv = Path.home() / ".venvs" / "gnm_v4"
+        return any(p.exists() for p in (venv / "bin" / "python", venv / "Scripts" / "python.exe"))
+
+    def _use_legacy(self, cmd_args: list[str] | None = None, backend: str | None = None) -> bool:
+        if cmd_args and cmd_args[0] == "mitsuba":
+            return True
+        req = (backend or "").strip().lower()
+        if req == "jax":
+            return True
+        if req == "":
+            req = os.environ.get("MFM_BACKEND", "pytorch").strip().lower()
+        if req == "jax":
+            return True
+        if self._has_native_litert():
+            return False
+        if self._has_legacy_venv():
+            if not self._warned_fallback:
+                self._warned_fallback = True
+                log.warning(
+                    "[MFM] ai-edge-litert is not installed in ComfyUI's Python; falling back to legacy JAX venv. "
+                    "Install 'pip install ai-edge-litert scipy' in ComfyUI's Python to use the native PyTorch backend."
+                )
+            return True
+        raise RuntimeError(
+            "ComfyUI-MFM native PyTorch backend requires 'ai-edge-litert' and 'scipy'. "
+            "Run: pip install ai-edge-litert scipy (or set backend='jax' with a legacy ~/.venvs/gnm_v4 venv)."
+        )
+
+    @property
+    def backend(self) -> str:
+        return self._legacy.backend if self._use_legacy() else self._native.backend
+
+    def alive(self) -> bool:
+        return self._native.alive() or self._legacy.alive()
+
+    def stop(self) -> None:
+        self._native.stop()
+        self._legacy.stop()
+
+    def run(self, cmd_args: list[str], keep_models_loaded: bool, progress: _Progress | None = None,
+            backend: str | None = None) -> None:
+        if self._use_legacy(cmd_args, backend=backend):
+            self._legacy.run(cmd_args, keep_models_loaded, progress)
+        else:
+            self._native.run(cmd_args, keep_models_loaded, progress)
+
+
+_WORKER = _GNMDispatcher()
 atexit.register(_WORKER.stop)
 
 
@@ -421,7 +496,8 @@ _TRACKING = {"accurate": 2, "balanced": 1, "fast": 0}
 def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: int, fast_landmarks: bool,
               tracking: str, keep_models_loaded: bool, progress: _Progress | None,
               expression_freedom: float = 1.0, temporal_smoothing: float = 1.0,
-              landmark_model: str = "edge_xxs", gmr_expression_init: bool = False) -> Path:
+              landmark_model: str = "edge_xxs", gmr_expression_init: bool = False,
+              backend: str = "pytorch") -> Path:
     """Track + fit a clip (uint8 frames already at working size); cached by content and settings."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     h = _hash_frames(frames_work)
@@ -431,6 +507,8 @@ def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: i
         h.update(f"_ef{expression_freedom:.3f}_sm{temporal_smoothing:.3f}".encode())
     if landmark_model != "edge_xxs" or gmr_expression_init:
         h.update(f"_lm{landmark_model}_gmre{int(bool(gmr_expression_init))}".encode())
+    if backend != "pytorch":
+        h.update(f"_bk{backend}".encode())
     work_dir = CACHE_DIR / f"fit_{h.hexdigest()}"
     work_dir.mkdir(parents=True, exist_ok=True)
     out_npz = work_dir / "gnm_params.npz"
@@ -459,6 +537,7 @@ def _fit_clip(frames_work: np.ndarray, fps: float, cal_steps: int, temp_steps: i
             ],
             keep_models_loaded=keep_models_loaded,
             progress=progress,
+            backend=backend,
         )
         os.replace(work_dir / "gnm_params.tmp.npz", out_npz)
         first = work_dir / "verts_original_x1.000.npy"
@@ -587,7 +666,7 @@ class MFM_GNMExtractVideo:
                 "temp_steps": ("INT", {"default": 200, "min": 50, "max": 1200, "step": 50, "tooltip": "Temporal fitting steps. The whole clip is fitted at once on the GPU, so the cost barely grows with the number of frames."}),
                 "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64, "tooltip": "Max processing/render width in pixels (0 = native). 512–768 suits 480p/512p H3 video."}),
                 "fast_landmarks": ("BOOLEAN", {"default": True, "tooltip": "ON (recommended): skips the second landmark refinement pass. Turn OFF only for extreme micro-expressions."}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "ON: keeps the GNM worker (models + compiled fitter) alive between runs, saving ~10–25 s per video. OFF: stops it after each run to free its RAM/VRAM."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "ON: keeps the GNM v4 models (PyTorch / LiteRT) loaded between runs, saving ~4–15 s per video. OFF: unloads them after each run to free RAM/VRAM."}),
                 "tracking": (["balanced", "fast", "accurate"], {"default": "balanced", "tooltip": "Landmark ROI refinement passes per frame while tracking. accurate: 2 (Google default). balanced: 1, ~40% faster tracking, landmarks within ~0.1 px median. fast: 0."}),
             },
             "optional": {
@@ -596,12 +675,14 @@ class MFM_GNMExtractVideo:
                 "temporal_smoothing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.1, "tooltip": "Scales the temporal vertex velocity/acceleration terms. 1 = official. 0.3-0.5 keeps fast changes (quick mouth/brow moves); higher = smoother."}),
                 "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
                 "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
+                "backend": (["pytorch", "jax"], {"default": "pytorch", "tooltip": "pytorch (default): runs 100% natively in ComfyUI's PyTorch + ai-edge-litert (no separate venv). jax: legacy separate ~/.venvs/gnm_v4 subprocess worker."}),
             },
         }
 
     def extract(self, images, fps, render_mode, prior_std, prior_seed, cal_steps, temp_steps, max_width,
                 fast_landmarks=True, keep_models_loaded=False, tracking="balanced", render_options=None,
-                expression_freedom=1.0, temporal_smoothing=1.0, landmark_model="edge_xxs", gmr_expression_init=False):
+                expression_freedom=1.0, temporal_smoothing=1.0, landmark_model="edge_xxs", gmr_expression_init=False,
+                backend="pytorch"):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         progress = _Progress()
         T, H, W = images.shape[:3]
@@ -615,7 +696,8 @@ class MFM_GNMExtractVideo:
         out_npz = _fit_clip(frames_work, fps, cal_steps, temp_steps, fast_landmarks, tracking,
                             keep_models_loaded or mitsuba, progress.sub(0.0, 0.9),
                             float(expression_freedom), float(temporal_smoothing),
-                            landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init))
+                            landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init),
+                            backend=str(backend))
 
         verts = _pose_vertices(str(out_npz), id_mode, prior_std, prior_seed, 1.0, "", keep_models_loaded or mitsuba, progress.sub(0.9, 0.92))
         if mitsuba:
@@ -666,7 +748,7 @@ class MFM_GNMIdentitySwap:
                 "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "Gaussian spread for clean_prior head shape (0.0 = mean template head, 0.80 = natural random head)."}),
                 "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647, "tooltip": "Random seed for clean_prior identity."}),
                 "expression_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.5, "step": 0.05, "tooltip": "Multiplier for facial expression intensity (1.0 = original, 1.2–1.4 = more expressive, 0.7 = subtler)."}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "ON: keeps the GNM worker warm for instant re-renders when tweaking seeds/expression_scale. OFF: stops it after each run."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "ON: keeps the GNM v4 models loaded for instant re-renders when tweaking seeds/expression_scale. OFF: unloads them after each run."}),
             },
             "optional": {
                 "donor_params": ("MFM_PARAMS", {"tooltip": "Optional second MFM_PARAMS to borrow head shape from when identity_mode=donor."}),
@@ -716,7 +798,7 @@ class MFM_GNMFaceEditor:
                 "identity_mode": (["original", "clean_prior"], {"default": "original", "tooltip": "Head shape of the output mesh, as in Identity Swap."}),
                 "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
-                "keep_models_loaded": ("BOOLEAN", {"default": True, "tooltip": "Keep the GNM worker warm between edits."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": True, "tooltip": "Keep the GNM v4 models loaded between edits."}),
             },
             "optional": {
                 "mfm_params": ("MFM_PARAMS", {"tooltip": "One face from Extract or Split People. Connect this OR people."}),
@@ -1137,7 +1219,7 @@ class MFM_GNMRetargetToImage:
                 "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
                 "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64, "tooltip": "Max width for fitting the reference image (0 = native). The output is always rendered at the reference image's own size."}),
                 "cal_steps": ("INT", {"default": 300, "min": 50, "max": 1000, "step": 50, "tooltip": "Fitting steps for the reference image (one image: cheap, more steps = better shape)."}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "Keep the GNM worker alive between runs."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "Keep the GNM v4 models loaded between runs."}),
                 "blend_frames": ("INT", {"default": 12, "min": 1, "max": 120, "tooltip": "With blend: frames to go from the reference's expression/gaze to the guide's."}),
             },
             "optional": {
@@ -1400,7 +1482,7 @@ class MFM_GNMBakeTexture:
                 "mirror_fill": ("BOOLEAN", {"default": True, "tooltip": "Fill the side of the face the photo does not see with the mirrored visible side."}),
                 "max_width": ("INT", {"default": 1024, "min": 0, "max": 3840, "step": 64, "tooltip": "Fit/bake resolution (0 = native). Higher keeps more skin detail."}),
                 "cal_steps": ("INT", {"default": 300, "min": 50, "max": 1000, "step": 50, "tooltip": "Fitting steps for the photo."}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "Keep the GNM worker alive between runs."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "Keep the GNM v4 models loaded between runs."}),
             },
         }
 
@@ -1464,7 +1546,7 @@ class MFM_BodyHeadMerge:
                 "prior_std": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "prior_seed": ("INT", {"default": 42, "min": 0, "max": 2147483647}),
                 "expression_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.5, "step": 0.05}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "GNM v4 only (landmarks, GMR, JAX fitter in the GNM worker). ON: keeps the worker alive between runs, so the next run skips reloading the models and recompiling the fitter. OFF: stops it after the run to free its RAM/VRAM. The picker's SAM model is controlled by unload_model."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "GNM v4 only (landmarks, GMR, PyTorch fitter — or legacy JAX worker when backend='jax'). ON: keeps the models loaded between runs to skip reloading. OFF: unloads them after the run to free RAM/VRAM. The picker's SAM model is controlled by unload_model."}),
                 "neck_from": (["mhr", "gnm"], {"default": "mhr", "tooltip": "mhr: the GNM head is cut along the jaw and the MHR neck meets it (cleanest seam). gnm: keeps the head cut from Mesh Options (the GNM neck stub)."}),
                 "neck_cut": ("FLOAT", {"default": 1.60, "min": 1.40, "max": 1.70, "step": 0.01, "tooltip": "Height (rest-pose metres) above which the MHR head is removed. Lower = less MHR neck; raise it if a gap shows between the GNM head and the body."}),
             },
@@ -1550,7 +1632,7 @@ def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps:
                 fast_landmarks: bool, expression_freedom: float, temporal_smoothing: float,
                 keep_models_loaded: bool, progress: _Progress | None, masks: np.ndarray | None = None,
                 shot_cuts: bool = True, landmark_model: str = "edge_xxs",
-                gmr_expression_init: bool = False) -> list[Path]:
+                gmr_expression_init: bool = False, backend: str = "pytorch") -> list[Path]:
     """Multi-person track + fit, cached by content and settings. Returns person npz paths (person 1 first).
 
     masks: optional uint8 [P, T, H, W] at the work size, one per person (person k = mask k).
@@ -1561,6 +1643,8 @@ def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps:
              f"{expression_freedom:.3f}_{temporal_smoothing:.3f}_{shot_cuts}".encode())
     if landmark_model != "edge_xxs" or gmr_expression_init:
         h.update(f"_lm{landmark_model}_gmre{int(bool(gmr_expression_init))}".encode())
+    if backend != "pytorch":
+        h.update(f"_bk{backend}".encode())
     if masks is not None:
         h.update(hashlib.blake2b(np.ascontiguousarray(masks[:, :, ::4, ::4]).tobytes(), digest_size=16).digest())
     work_dir = CACHE_DIR / f"multi_{h.hexdigest()}"
@@ -1584,7 +1668,7 @@ def _fit_people(frames_work: np.ndarray, fps: float, max_people: int, cal_steps:
                          "--expr_freedom", str(expression_freedom), "--smoothing", str(temporal_smoothing),
                          "--landmark_model", str(landmark_model),
                          *(["--gmr_expression_init"] if gmr_expression_init else [])],
-                        keep_models_loaded=keep_models_loaded, progress=progress)
+                        keep_models_loaded=keep_models_loaded, progress=progress, backend=backend)
         finally:
             in_npy.unlink(missing_ok=True)
             mask_npy.unlink(missing_ok=True)
@@ -1645,7 +1729,7 @@ class MFM_GNMExtractMultiPerson:
                 "temp_steps": ("INT", {"default": 200, "min": 50, "max": 1200, "step": 50}),
                 "max_width": ("INT", {"default": 768, "min": 0, "max": 3840, "step": 64}),
                 "fast_landmarks": ("BOOLEAN", {"default": True}),
-                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "GNM v4 only (landmarks, GMR, JAX fitter in the GNM worker). ON: keeps the worker alive between runs, so the next run skips reloading the models and recompiling the fitter. OFF: stops it after the run to free its RAM/VRAM. The picker's SAM model is controlled by unload_model."}),
+                "keep_models_loaded": ("BOOLEAN", {"default": False, "tooltip": "GNM v4 only (landmarks, GMR, PyTorch fitter — or legacy JAX worker when backend='jax'). ON: keeps the models loaded between runs to skip reloading. OFF: unloads them after the run to free RAM/VRAM. The picker's SAM model is controlled by unload_model."}),
             },
             "optional": {
                 "render_options": ("MFM_RENDER_OPTS", {"tooltip": "Connect Mesh Options to set the style for all heads. For Face Motion V3 512, use gnm_studio even with multiple people."}),
@@ -1664,6 +1748,7 @@ class MFM_GNMExtractMultiPerson:
                 "hands_mode": (["full", "auto", "relaxed_down"], {"default": "full", "tooltip": "GNM Body hand/arm handling. full (default): tracks both arms and hands with anatomical finger limits and 2-stage palm/finger alignment. auto: relaxes arms straight down when elbows/hands are off-screen or hugging the bottom border (prevents phantom hands in bust/podcast close-ups). relaxed_down: always keeps arms relaxed straight down at sides for clean head+shoulders+chest close-ups."}),
                 "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
                 "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
+                "backend": (["pytorch", "jax"], {"default": "pytorch", "tooltip": "pytorch (default): runs 100% natively in ComfyUI's PyTorch + ai-edge-litert (no separate venv). jax: legacy separate ~/.venvs/gnm_v4 subprocess worker."}),
             },
         }
 
@@ -1672,6 +1757,7 @@ class MFM_GNMExtractMultiPerson:
                 person_1_mask=None, person_2_mask=None, when_lost="hide", shot_cuts=True,
                 identity_mode="original", prior_std=0.80, prior_seed=42, mhr_pose_data=None, body_neck_cut=1.60,
                 body_mode="head_only", hands_mode="full", landmark_model="edge_xxs", gmr_expression_init=False,
+                backend="pytorch",
                 person_masks=None, person_colors=False, person_hues=False, frames_work=None,
                 progress=None, body_fit_steps=80, sam3d_body_model=None, run_hand_refinement=True):
         """`person_masks` (Python callers, e.g. the Mesh Picker): up to 4 masks instead of person_1/2_mask.
@@ -1691,7 +1777,8 @@ class MFM_GNMExtractMultiPerson:
         paths = _fit_people(frames_work, fps, max_people if masks is None else len(masks), cal_steps, temp_steps,
                             fast_landmarks, float(expression_freedom), float(temporal_smoothing), True,
                             progress.sub(0.0, 0.70 if body_mode == "gnm_body" else 0.85), masks=masks, shot_cuts=bool(shot_cuts),
-                            landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init))
+                            landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init),
+                            backend=str(backend))
         verts = [_pose_vertices(str(p), identity_mode, float(prior_std), int(prior_seed) + k, 1.0, "", True, None)
                  for k, p in enumerate(paths)]
         if when_lost == "hide":
@@ -2146,6 +2233,7 @@ class MFM_GNMBodyFaceExtract:
                 "hands_mode": (["full", "auto", "relaxed_down"], {"default": "full", "tooltip": "GNM Body hand/arm handling. full (default): tracks both arms and hands with anatomical finger limits and 2-stage palm/finger alignment. auto: relaxes arms straight down when elbows/hands are off-screen or hugging the bottom border (prevents phantom hands in bust/podcast close-ups). relaxed_down: always keeps arms relaxed straight down at sides for clean head+shoulders+chest close-ups."}),
                 "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
                 "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
+                "backend": (["pytorch", "jax"], {"default": "pytorch", "tooltip": "pytorch (default): runs 100% natively in ComfyUI's PyTorch + ai-edge-litert (no separate venv). jax: legacy separate ~/.venvs/gnm_v4 subprocess worker."}),
             },
         }
 
@@ -2154,7 +2242,7 @@ class MFM_GNMBodyFaceExtract:
                 mhr_pose_data=None, render_options=None, identity_mode="original", prior_std=0.80, prior_seed=42,
                 expression_freedom=1.0, temporal_smoothing=1.0, expression_scale=1.0, run_hand_refinement=True,
                 mesh_background="black", person_mask=None, hands_mode="full",
-                landmark_model="edge_xxs", gmr_expression_init=False):
+                landmark_model="edge_xxs", gmr_expression_init=False, backend="pytorch"):
         from . import gnm_body
 
         progress = _Progress()
@@ -2173,6 +2261,7 @@ class MFM_GNMBodyFaceExtract:
             float(expression_freedom), float(temporal_smoothing), True,
             progress.sub(0.0, 0.55), masks=masks, shot_cuts=True,
             landmark_model=str(landmark_model), gmr_expression_init=bool(gmr_expression_init),
+            backend=str(backend),
         )
         head_verts = _pose_vertices(str(paths[0]), identity_mode, float(prior_std), int(prior_seed),
                                     float(expression_scale), "", True, None)

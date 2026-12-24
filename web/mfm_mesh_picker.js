@@ -727,6 +727,11 @@ app.registerExtension({
     const onConfigure = node.onConfigure;
     node.onConfigure = function () {
       const r = onConfigure?.apply(this, arguments);
+      for (const w of node.widgets || []) {
+        if (w.type === "combo" && Array.isArray(w.options?.values) && w.options.values.length && !w.options.values.includes(w.value)) {
+          w.value = w.options.values[0];
+        }
+      }
       setTimeout(() => { Object.assign(st, parse(widget?.value)); }, 0);
       return r;
     };
