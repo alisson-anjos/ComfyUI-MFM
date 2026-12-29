@@ -644,8 +644,8 @@ class MFM_GNMExtractVideo:
 
     CATEGORY = "MFM / FaceMotion"
     FUNCTION = "extract"
-    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS")
-    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS", "MESH")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params", "mesh")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -676,13 +676,16 @@ class MFM_GNMExtractVideo:
                 "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
                 "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
                 "backend": (["pytorch", "jax"], {"default": "pytorch", "tooltip": "pytorch (default): runs 100% natively in ComfyUI's PyTorch + ai-edge-litert (no separate venv). jax: legacy separate ~/.venvs/gnm_v4 subprocess worker."}),
+                "mesh_frames": ("STRING", {"default": "", "tooltip": "Mesh export: frames for the MESH output. '' = all frames, '-1' = last, or a list like '0,50,100'."}),
+                "mesh_yup": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: convert OpenCV camera space (+Y down, +Z forward) to glTF/Blender Y-up."}),
+                "mesh_center": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: center the mesh on frame 0 bounding box (root motion kept)."}),
             },
         }
 
     def extract(self, images, fps, render_mode, prior_std, prior_seed, cal_steps, temp_steps, max_width,
                 fast_landmarks=True, keep_models_loaded=False, tracking="balanced", render_options=None,
                 expression_freedom=1.0, temporal_smoothing=1.0, landmark_model="edge_xxs", gmr_expression_init=False,
-                backend="pytorch"):
+                backend="pytorch", mesh_frames="", mesh_yup=True, mesh_center=True):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         progress = _Progress()
         T, H, W = images.shape[:3]
@@ -706,7 +709,17 @@ class MFM_GNMExtractVideo:
             mo, ov = _render(verts, str(out_npz), _opts(render_options), frames_work, progress.sub(0.92, 1.0),
                              texture=_texture(render_options))
         progress(1.0)
-        return (_uint8_to_tensor(mo[:T]), _uint8_to_tensor(ov[:T]), {"npz_path": str(out_npz)})
+        # MFM_MESH_EXPORT_PATCH_V1: native ComfyUI MESH (GNM v4 Head, camera space -> Y-up)
+        _mesh_out = None
+        try:
+            _mesh_out = _mfm_mesh_to_comfy(
+                np.asarray(verts)[:int(T)], _topology().triangles,
+                _mfm_mesh_frames(int(T), mesh_frames),
+                yup=bool(mesh_yup), center=bool(mesh_center),
+            )
+        except Exception as _e:
+            print(f"[MFM] mesh export skipped: {_e}")
+        return (_uint8_to_tensor(mo[:T]), _uint8_to_tensor(ov[:T]), {"npz_path": str(out_npz)}, _mesh_out)
 
     @staticmethod
     def _mitsuba(out_npz: Path, verts: np.ndarray, frames: np.ndarray, keep_models_loaded: bool):
@@ -2197,8 +2210,8 @@ class MFM_GNMBodyFaceExtract:
 
     CATEGORY = "MFM / FaceMotion"
     FUNCTION = "extract"
-    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS", "MFM_BODY_PARAMS", "FLOAT")
-    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params", "body_params", "fps")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MFM_PARAMS", "MFM_BODY_PARAMS", "FLOAT", "MESH")
+    RETURN_NAMES = ("mesh_only", "mesh_overlay", "mfm_params", "body_params", "fps", "mesh")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -2234,6 +2247,9 @@ class MFM_GNMBodyFaceExtract:
                 "landmark_model": (["edge_xxs", "vit_large"], {"default": "edge_xxs", "tooltip": "GLR 729-landmark model. edge_xxs (~33 MB, default): fast. vit_large (~1.6 GB, auto-downloaded on first use): Google's high-accuracy model, much stronger on the 66 intraoral tongue landmarks, wide mouths, eyelids, and profiles."}),
                 "gmr_expression_init": ("BOOLEAN", {"default": False, "tooltip": "OFF (default): fast 3-keyframe GMR identity warm start. ON: runs Google's GMR ViT-Large per frame to initialize all 383 expression dims (including the 32 tongue-out coefficients) and eye gaze before fitting — unlocks sticking tongue out and extreme mouth shapes past lip/teeth collision barriers (slower on CPU)."}),
                 "backend": (["pytorch", "jax"], {"default": "pytorch", "tooltip": "pytorch (default): runs 100% natively in ComfyUI's PyTorch + ai-edge-litert (no separate venv). jax: legacy separate ~/.venvs/gnm_v4 subprocess worker."}),
+                "mesh_frames": ("STRING", {"default": "", "tooltip": "Mesh export: frames for the MESH output. '' = all frames, '-1' = last, or a list like '0,50,100'."}),
+                "mesh_yup": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: convert OpenCV camera space (+Y down, +Z forward) to glTF/Blender Y-up."}),
+                "mesh_center": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: center the mesh on frame 0 bounding box (root motion kept)."}),
             },
         }
 
@@ -2242,7 +2258,8 @@ class MFM_GNMBodyFaceExtract:
                 mhr_pose_data=None, render_options=None, identity_mode="original", prior_std=0.80, prior_seed=42,
                 expression_freedom=1.0, temporal_smoothing=1.0, expression_scale=1.0, run_hand_refinement=True,
                 mesh_background="black", person_mask=None, hands_mode="full",
-                landmark_model="edge_xxs", gmr_expression_init=False, backend="pytorch"):
+                landmark_model="edge_xxs", gmr_expression_init=False, backend="pytorch",
+                mesh_frames="", mesh_yup=True, mesh_center=True):
         from . import gnm_body
 
         progress = _Progress()
@@ -2304,7 +2321,82 @@ class MFM_GNMBodyFaceExtract:
             "mean_core_joint_error_cm": float(bparams["mean_core_joint_error_cm"]),
         }
         progress(1.0)
-        return (_uint8_to_tensor(mo[:T_out]), _uint8_to_tensor(ov[:T_out]), mfm_params, body_params, float(fps))
+        # MFM_MESH_EXPORT_PATCH_V1: native ComfyUI MESH (unified GNM v4 Body + Face, camera space -> Y-up)
+        _mesh_out = None
+        try:
+            _bT = int(T_out)
+            _bv = np.asarray(bverts[:min(_bT, len(bverts))], dtype=np.float32).copy()
+            _F_ref = float(max(W_s, H_s))
+            _fp = np.asarray(tracks[0]["focal"], dtype=np.float32)[:len(_bv)]
+            _fp = np.where(_fp > 1.0, _fp, _F_ref)
+            _bv[..., 2] *= (_F_ref / _fp)[:, None]
+            _mesh_out = _mfm_mesh_to_comfy(
+                _bv, body_model.mesh_topology().triangles,
+                _mfm_mesh_frames(len(_bv), mesh_frames),
+                yup=bool(mesh_yup), center=bool(mesh_center),
+                valid=np.asarray(tracks[0]["valid"], dtype=bool)[:len(_bv)],
+            )
+        except Exception as _e:
+            print(f"[MFM] mesh export skipped: {_e}")
+        return (_uint8_to_tensor(mo[:T_out]), _uint8_to_tensor(ov[:T_out]), mfm_params, body_params, float(fps), _mesh_out)
+
+
+# --- MFM_MESH_EXPORT_PATCH_V1: native ComfyUI MESH output (head + body/face) ---
+def _mfm_mesh_frames(num_frames, spec=""):
+    """Frame indices for the MESH output. '' = all frames; '-1' = last; '0,50,100' = explicit list."""
+    spec = str(spec or "").strip()
+    if not spec:
+        return list(range(int(num_frames)))
+    out = []
+    for tok in spec.replace(";", ",").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        i = int(tok)
+        if i < 0:
+            i += int(num_frames)
+        if 0 <= i < int(num_frames) and i not in out:
+            out.append(i)
+    return out or list(range(int(num_frames)))
+
+
+def _mfm_mesh_to_comfy(verts, triangles, frame_ids, yup=True, center=True, valid=None):
+    """Posed vertices (T, N, 3) in OpenCV camera space -> comfy_api MESH (B, N, 3)."""
+    try:
+        from comfy_api.latest._util import geometry_types as _cg
+    except Exception as _e:  # ComfyUI too old for native 3D types
+        print(f"[MFM] mesh export: comfy_api geometry_types unavailable ({_e})")
+        return None
+    v = np.asarray(verts, dtype=np.float32)
+    tris = np.asarray(triangles, dtype=np.int64)
+    if v.ndim != 3 or tris.ndim != 2:
+        return None
+    if tris.shape[1] != 3:
+        tris = tris[:, :3]
+    ids = [int(i) for i in frame_ids if 0 <= int(i) < v.shape[0]]
+    if not ids:
+        return None
+    v = v[ids].copy()
+    if yup:  # 180 deg around X: OpenCV (+Y down, +Z fwd) -> glTF/Blender Y-up, winding kept
+        v[..., 1] *= -1.0
+        v[..., 2] *= -1.0
+    if center:
+        lo = v[0].min(axis=0)
+        hi = v[0].max(axis=0)
+        v -= (0.5 * (lo + hi)).astype(np.float32)
+    if valid is not None:
+        val = np.asarray(valid, dtype=bool)
+        for k, i in enumerate(ids):
+            if i < val.shape[0] and not bool(val[i]):
+                v[k] = 0.0
+    vt = torch.from_numpy(np.ascontiguousarray(v)).float()
+    ft = torch.from_numpy(np.ascontiguousarray(tris)).long().unsqueeze(0).expand(v.shape[0], -1, -1)
+    try:
+        return _cg.MESH(vertices=vt, faces=ft)
+    except Exception as _e:
+        print(f"[MFM] mesh export: MESH() failed ({_e})")
+        return None
+
 
 
 NODE_CLASS_MAPPINGS = {
